@@ -19,11 +19,13 @@ from tabbybot.constants import (
     WATCHDOG_ESCALATE_RETRY_SEC,
     WATCHDOG_ESCALATE_WINDOW_SEC,
     WATCHDOG_NO_EXP_SEC,
+    WATCHDOG_NO_COMBAT_PROGRESS_SEC,
     WATCHDOG_NO_ATTACK_SEC,
     WATCHDOG_NO_MOVE_SEC,
     WATCHDOG_STALE_TARGET_SEC,
     WATCHDOG_STALE_WORLD_SEC,
     WATCHDOG_RELOGIN_MIN_SEC,
+    TRAVEL_DISTANCE_RELOGIN_SEC,
 )
 
 log = logging.getLogger(__name__)
@@ -124,6 +126,7 @@ class StuckWatchdog:
         escalate_count: int = WATCHDOG_ESCALATE_COUNT,
         escalate_window_sec: float = WATCHDOG_ESCALATE_WINDOW_SEC,
         escalate_retry_sec: float = WATCHDOG_ESCALATE_RETRY_SEC,
+        no_combat_progress_sec: float = WATCHDOG_NO_COMBAT_PROGRESS_SEC,
         # older names kept so existing callers don't break
         no_progress_sec: float | None = None,
         repeat_sec: float | None = None,
@@ -142,6 +145,7 @@ class StuckWatchdog:
         self.escalate_count = escalate_count
         self.escalate_window_sec = escalate_window_sec
         self.escalate_retry_sec = escalate_retry_sec
+        self.no_combat_progress_sec = float(no_combat_progress_sec)
         self.alert: dict[str, Any] | None = None
         self.recovered_at: float | None = None
         self.stopped = False  # never auto-stops overnight; kept for payload compatibility
@@ -159,11 +163,14 @@ class StuckWatchdog:
         self._dmg_at: float = 0.0
         self._dmg_drop_at: float = 0.0
         self._dead_at: float | None = None
+        self._no_combat_progress_at: float | None = None
 
-    def _reset_baselines(self, now: float) -> None:
+    def _reset_baselines(self, now: float, *, keep_combat: bool = False) -> None:
         self._exp_at = now
         self._pos_at = now
         self._target_at = now
+        if not keep_combat:
+            self._no_combat_progress_at = now
 
     def _on_progress(self, now: float) -> None:
         if self.alert:
@@ -184,8 +191,11 @@ class StuckWatchdog:
         if exp_key != self._exp_key or self._exp_at is None:
             if self._exp_key is not None and exp_key != self._exp_key:
                 self._on_progress(now)
+                self._no_combat_progress_at = now
             self._exp_key = exp_key
             self._exp_at = now
+            if self._no_combat_progress_at is None:
+                self._no_combat_progress_at = now
 
         pos = controller.position
         pos_key = (pos.map_id, int(pos.x // 40), int(pos.y // 40)) if pos is not None else None
@@ -216,6 +226,7 @@ class StuckWatchdog:
             self._pos_at = now
             self._target_at = now
             self._exp_at = now
+            self._no_combat_progress_at = now
             return None
 
         # No damage dealt for 10 s while hunting with mobs around -> retarget; 40 s -> re-login.
@@ -236,16 +247,29 @@ class StuckWatchdog:
                     self._dmg_drop_at = now
                     return self._act("10 秒沒有造成傷害，換目標", now, style="drop")
 
+        in_combat = _in_combat(controller, now)
+        if in_combat:
+            self._no_combat_progress_at = now
+
         reason = None
         style = "drop"  # drop = resync; relogin = no EXP; hard = LoginError
         if login_error:
             reason = "登入失敗或會話已失效（LoginError）"
             style = "hard"
+        elif (
+            hunting
+            and not in_combat
+            and self._no_combat_progress_at is not None
+            and now - self._no_combat_progress_at >= self.no_combat_progress_sec
+        ):
+            mins = int((now - self._no_combat_progress_at) // 60)
+            reason = f"{mins} 分鐘沒有擊殺也沒有進展（非戰鬥）"
+            style = "relogin"
         elif hunting and _questing(controller) and now - hit_at <= 60.0:
             # 解任務中且仍在打怪：經驗少是正常的，不觸發沒經驗重登。
             self._exp_at = now
         elif hunting and (kind in {"travel", "portal"} or getattr(controller, "travel_phase", None)):
-            # 切圖走路途中本來不會打怪，不因沒經驗而重登；卡住不動仍由下面的位移檢查處理。
+            # 切圖走路途中本來不會打怪，不因沒經驗而重登（10 分鐘無進展仍會重登）。
             self._exp_at = now
         elif hunting and now - (now if self._exp_at is None else self._exp_at) >= self.no_exp_sec:
             mins = int((now - self._exp_at) // 60)
@@ -257,9 +281,13 @@ class StuckWatchdog:
         elif hunting and kind in MOVE_KINDS and now - (now if self._pos_at is None else self._pos_at) >= self.no_move_sec:
             mins = int((now - self._pos_at) // 60)
             reason = f"移動中但 {mins} 分鐘沒有前進（可能卡在牆邊）"
+            if self._should_relogin_for_no_move(controller, kind, now):
+                style = "relogin"
         elif hunting and not _is_resting(controller) and now - (now if self._pos_at is None else self._pos_at) >= self.no_move_sec:
             mins = int((now - self._pos_at) // 60)
             reason = f"位置 {mins} 分鐘沒變（非回血）"
+            if self._should_relogin_for_no_move(controller, kind, now):
+                style = "relogin"
         elif hunting and self._moving_no_attack(controller, kind, now):
             reason = "移動中 60 秒沒有出手也沒有經驗"
             # First time: drop and retarget. If it happens again, re-login.
@@ -275,6 +303,17 @@ class StuckWatchdog:
         if reason is None:
             return None
         return self._act(reason, now, style=style)
+
+    def _should_relogin_for_no_move(self, controller: Any, kind: str, now: float) -> bool:
+        """Re-login after 3 minutes frozen during travel, or on the second no-move drop."""
+        pos_at = now if self._pos_at is None else self._pos_at
+        frozen = now - pos_at
+        traveling = kind in MOVE_KINDS or bool(getattr(controller, "travel_phase", None))
+        if traveling and frozen >= TRAVEL_DISTANCE_RELOGIN_SEC:
+            return True
+        if self._last_action == "drop" and now - self._last_action_at >= self.no_move_sec:
+            return True
+        return False
 
     def _stale_world(self, controller: Any, now: float) -> bool:
         if not getattr(controller, "world_ready", False) and not getattr(controller, "last_snapshot_at", 0):
@@ -369,7 +408,9 @@ class StuckWatchdog:
             self._last_action = "drop"
             self._last_action_at = now
             self.recovered_at = now
-            self._reset_baselines(now)
+            # Keep the no-combat timer so a 10-minute relogin can still fire
+            # after repeated "位置沒變" drops at the same spot.
+            self._reset_baselines(now, keep_combat=True)
             return "drop"
 
         # Re-login: LoginError is immediate; no-EXP is at most once per 5 minutes.
@@ -411,11 +452,9 @@ class StuckWatchdog:
                       "time": datetime.now().strftime("%H:%M:%S")}
         log.warning("%s", text)
         write_alert_line(text, self.alerts_path)
-        try:
-            title = "Tabby 外掛（嚴重）" if level == "escalate" else "Tabby 外掛"
-            self.notify(title, text)
-        except Exception:
-            pass
+        if "沒有造成傷害" in reason:
+            return  # 主人要求：無傷害換目標只記錄、不通知，自行處理
+        # 主人要求（11/30）：卡住警報不再跳 Mac 通知，只記錄並自行恢復
         if self.hook is not None:
             try:
                 self.hook(self.webhook_payload(reason, level))
@@ -451,6 +490,20 @@ def _chasing_hit_elite(controller) -> bool:
             return False
         mon = controller.monsters.monsters.get(tid) or {}
         return int(mon.get("health", 0)) > 0 and bool(controller.is_elite(mon))
+    except Exception:
+        return False
+
+
+def _in_combat(controller: Any, now: float) -> bool:
+    hit_at = float(getattr(controller, "last_own_hit_at", 0.0) or 0.0)
+    if hit_at > 0 and now - hit_at <= 60.0:
+        return True
+    tid = getattr(controller, "attack_target", None) or getattr(controller, "chase_target", None)
+    if not tid:
+        return False
+    try:
+        mon = controller.monsters.monsters.get(tid) or {}
+        return int(mon.get("health", 0)) > 0
     except Exception:
         return False
 

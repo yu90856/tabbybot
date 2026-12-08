@@ -1,4 +1,4 @@
-"""Daily quest helpers. Only auto-handles free monster-kill quests."""
+"""Daily quest helpers. Auto-accepts monster-kill quests of any count; auto-cancels equipment hand-in and PvP (vendetta) quests."""
 
 from __future__ import annotations
 
@@ -13,6 +13,17 @@ QUEST_REFRESH_INTERVAL_SEC = 20.0
 QUEST_IDLE_RECHECK_SEC = 15 * 60.0
 
 OBJECTIVE_MONSTER = "MONSTER"
+# Types confirmed in tests (EQUIP_DELIVER, ITEM) and existing client/GUI (VENDETTA).
+OBJECTIVE_EQUIP_DELIVER = "EQUIP_DELIVER"
+OBJECTIVE_EQUIPMENT = "EQUIPMENT"  # live board, e.g. 装备收集：1件白装
+OBJECTIVE_ITEM = "ITEM"
+OBJECTIVE_VENDETTA = "VENDETTA"
+AUTO_CANCEL_TYPES = frozenset({
+    OBJECTIVE_EQUIP_DELIVER,
+    OBJECTIVE_EQUIPMENT,
+    OBJECTIVE_ITEM,
+    OBJECTIVE_VENDETTA,
+})
 
 QUEST_LIMIT_MARKERS = (
     "任務領取已滿",
@@ -113,6 +124,32 @@ def objective_type(quest: dict[str, Any]) -> str:
 
 def is_monster_quest(quest: dict[str, Any]) -> bool:
     return objective_type(quest) == OBJECTIVE_MONSTER
+
+
+def is_equip_handover_quest(quest: dict[str, Any]) -> bool:
+    """True for equipment or item hand-in quests."""
+    return objective_type(quest) in {OBJECTIVE_EQUIP_DELIVER, OBJECTIVE_EQUIPMENT, OBJECTIVE_ITEM}
+
+
+def is_pvp_quest(quest: dict[str, Any]) -> bool:
+    """True for player-kill / vendetta quests."""
+    return objective_type(quest) == OBJECTIVE_VENDETTA
+
+
+def is_auto_cancel_quest(quest: dict[str, Any]) -> bool:
+    """Equipment hand-in or PvP quests that should be cancelled by default."""
+    return objective_type(quest) in AUTO_CANCEL_TYPES
+
+
+def is_accepted_auto_cancel_quest(quest: dict[str, Any]) -> bool:
+    return is_auto_cancel_quest(quest) and bool(quest.get("accepted")) and not is_completed(quest)
+
+
+def should_auto_cancel_quest(quest: dict[str, Any]) -> bool:
+    """Accepted or offered equipment / PvP quests that auto-cancel should send to the official cancel API."""
+    if not is_auto_cancel_quest(quest) or is_completed(quest):
+        return False
+    return bool(quest.get("accepted")) or is_available(quest)
 
 
 def is_completed(quest: dict[str, Any]) -> bool:
@@ -284,8 +321,8 @@ def has_active_fast_kill_quest(quests: list[dict[str, Any]]) -> bool:
 
 
 def has_active_auto_kill_quest(quests: list[dict[str, Any]]) -> bool:
-    """In-progress auto-handled kill quest: already-accepted <50 kill, or a 100-kill."""
-    return has_active_fast_kill_quest(quests) or has_active_kill_100_quest(quests)
+    """In-progress auto-handled monster-kill quest, regardless of required count."""
+    return has_active_monster_quest(quests)
 
 
 def pick_next_fast_kill_quest(
@@ -317,27 +354,38 @@ def pick_next_auto_kill_quest(
     *,
     fast: bool = False,
 ) -> dict[str, Any] | None:
-    """If fast: prefer kill count < 50, else fall back to kill-100. If not fast: kill-100 only."""
+    """First available monster-kill quest of any count. If fast, prefer smaller targets, then current map."""
     if has_active_auto_kill_quest(quests):
         return None
-    if fast:
-        chosen = pick_next_fast_kill_quest(quests, current_map)
-        if chosen is not None:
-            return chosen
-    return pick_next_kill_100_quest(quests, current_map)
+    candidates = [
+        quest for quest in quests
+        if is_available(quest) and is_monster_quest(quest) and is_auto_eligible(quest)
+    ]
+    if not candidates:
+        return None
+
+    def sort_key(quest: dict[str, Any]) -> tuple[int, int]:
+        target = quest_target(quest) or 10 ** 9
+        same = 0 if current_map is not None and quest_map_id(quest) == current_map else 1
+        if fast:
+            return (target, same)
+        return (same, target)
+
+    candidates.sort(key=sort_key)
+    return candidates[0]
 
 
 def active_auto_kill_target(quests: list[dict[str, Any]]) -> tuple[int | None, int]:
-    """Map and quest id for an in-progress auto kill quest. Prefers <50 over 100."""
+    """Map and quest id for an in-progress auto monster-kill quest. Smaller counts first."""
     active = [
         quest for quest in quests
-        if is_active_fast_kill_quest(quest) and quest_map_id(quest) is not None and skip_reason(quest) is None
+        if is_active_monster_quest(quest) and quest_map_id(quest) is not None and skip_reason(quest) is None
     ]
-    if active:
-        active.sort(key=lambda quest: quest_target(quest) or 0)
-        chosen = active[0]
-        return quest_map_id(chosen), quest_id(chosen) or 0
-    return active_kill_100_target(quests)
+    if not active:
+        return None, 0
+    active.sort(key=lambda quest: quest_target(quest) or 0)
+    chosen = active[0]
+    return quest_map_id(chosen), quest_id(chosen) or 0
 
 
 def _norm_key(key: object) -> str:
@@ -580,25 +628,20 @@ def quest_summary(
     if not quests:
         return f"{quota}。尚未讀取任務清單。"
     total = len(quests)
-    active = sum(1 for quest in quests if is_active_kill_100_quest(quest))
+    active = sum(1 for quest in quests if is_active_monster_quest(quest))
     available = sum(
         1 for quest in quests
-        if is_available(quest) and is_kill_100_quest(quest) and is_auto_eligible(quest)
+        if is_available(quest) and is_monster_quest(quest) and is_auto_eligible(quest)
     )
+    text = f"{quota}。清單 {total} 條 · 進行中打怪任務 {active} · 可接打怪任務 {available}"
     if fast:
         active_fast = sum(1 for quest in quests if is_active_fast_kill_quest(quest))
         available_fast = sum(
             1 for quest in quests
             if is_available(quest) and is_fast_kill_quest(quest) and is_auto_eligible(quest)
         )
-        return (
-            f"{quota}。清單 {total} 條 · 進行中低於 50 隻 {active_fast} · 可接低於 50 隻 {available_fast}"
-            f" · 進行中的 100 隻任務 {active} · 可接打 100 隻 {available}"
-        )
-    return (
-        f"{quota}。清單 {total} 條 · 進行中的 100 隻任務 {active}"
-        f" · 可接打 100 隻 {available}"
-    )
+        text += f" · 其中低於 50 隻：進行中 {active_fast}、可接 {available_fast}"
+    return text
 
 
 QUALITY_RANK = {

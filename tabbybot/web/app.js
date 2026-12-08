@@ -142,6 +142,80 @@
     });
   }
 
+  function fillTable(id, rows, emptyCols, emptyText, htmlRow) {
+    const table = $(id);
+    if (!table) return;
+    const body = table.querySelector("tbody");
+    body.innerHTML = "";
+    if (!rows.length) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = "<td colspan='" + emptyCols + "'>" + emptyText + "</td>";
+      body.appendChild(tr);
+      return;
+    }
+    rows.forEach((item) => {
+      const tr = document.createElement("tr");
+      tr.innerHTML = htmlRow(item);
+      body.appendChild(tr);
+    });
+  }
+
+  function renderQuotes(data) {
+    if ($("quotes-summary")) $("quotes-summary").textContent = (data && data.summary) || "尚未讀取商城";
+    if ($("quotes-meta")) {
+      $("quotes-meta").textContent = (data && data.updated_at)
+        ? ("上次更新（台北時間）：" + data.updated_at + "。只看行情，不會買、賣或上架。")
+        : "開始打怪後會自動讀取。只看行情，不會買、賣或上架。";
+    }
+    if ($("quotes-limits")) $("quotes-limits").textContent = (data && data.limits) || "";
+    const stats = $("quotes-stats");
+    if (stats) {
+      const rarity = (data && data.rarity) || [];
+      const bits = [
+        "<div><strong>" + escapeHtml(String((data && data.listing_count) || 0)) + "</strong><span>符合件數</span></div>",
+        "<div><strong>" + escapeHtml(String((data && data.listing_total) || 0)) + "</strong><span>目前全部上架</span></div>"
+      ];
+      rarity.forEach((row) => {
+        bits.push("<div><strong>" + escapeHtml(String(row.count)) + "</strong><span>" + escapeHtml(row.quality) + "</span></div>");
+      });
+      stats.innerHTML = bits.join("");
+    }
+    fillTable("quotes-groups", (data && data.groups) || [], 6, "沒有符合的商品行情", (row) =>
+      "<td>" + escapeHtml(row.name || "—") + (row.code ? "<div class=\"tiny\">" + escapeHtml(row.code) + "</div>" : "") + "</td>" +
+      "<td>" + escapeHtml(row.quality || "—") + "</td><td>" + escapeHtml(String(row.count)) + "</td>" +
+      "<td>" + escapeHtml(String(row.low ?? "—")) + "</td>" +
+      "<td>" + escapeHtml(String(row.median ?? "—")) + "</td>" +
+      "<td>" + escapeHtml(String(row.high ?? "—")) + "</td>"
+    );
+    fillTable("quotes-listings", (data && data.listings) || [], 5, "目前沒有上架資料", (row) =>
+      "<td>" + escapeHtml(row.name || "—") + "</td><td>" + escapeHtml(row.quality || "—") + "</td>" +
+      "<td>" + escapeHtml(String(row.price)) + "</td><td>" + escapeHtml(row.seller || "—") + "</td>" +
+      "<td>" + escapeHtml(row.code || "—") + "</td>"
+    );
+    if ($("quotes-trade-note")) {
+      $("quotes-trade-note").textContent = data && data.official_trade_history
+        ? "伺服器有提供成交資料"
+        : "需要連續兩次快照才能推測；不是官方成交紀錄";
+    }
+    fillTable("quotes-trades", (data && data.trades) || [], 5, "尚無推測紀錄或個人結算", (row) => {
+      const kind = row.kind || "";
+      const badge = kind.indexOf("settlement") >= 0 ? "settlement" : (kind.indexOf("expired") >= 0 ? "expired" : "inferred");
+      const label = kind.indexOf("settlement") >= 0 ? "個人結算" : (kind.indexOf("expired") >= 0 ? "推測到期" : "推測");
+      return "<td>" + escapeHtml(row.time || "—") + "</td><td>" + escapeHtml(row.name || "—") + "</td>" +
+        "<td>" + escapeHtml(row.quality || "—") + "</td><td>" + escapeHtml(String(row.price ?? "—")) + "</td>" +
+        "<td><span class=\"badge " + badge + "\">" + label + "</span> " + escapeHtml(row.note || "") + "</td>";
+    });
+  }
+
+  async function fetchQuotes() {
+    if (!$("quotes-groups")) return;
+    const q = $("quotes-query") ? $("quotes-query").value.trim() : "";
+    const path = "/api/market/quotes" + (q ? ("?item=" + encodeURIComponent(q)) : "");
+    const data = await api(path);
+    renderQuotes(data);
+    return data;
+  }
+
   function escapeHtml(value) {
     return String(value).replace(/[&<>"']/g, (ch) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
@@ -683,6 +757,9 @@
     if ($("opt-fast-quest") && document.activeElement !== $("opt-fast-quest")) {
       $("opt-fast-quest").checked = !!(state.options && state.options.fast_quest);
     }
+    if ($("opt-auto-cancel") && document.activeElement !== $("opt-auto-cancel")) {
+      $("opt-auto-cancel").checked = !(state.options && state.options.auto_cancel === false);
+    }
     if (state.daily_running) {
       if ($("opt-auto-quest") && document.activeElement !== $("opt-auto-quest")) {
         $("opt-auto-quest").checked = !!(state.options && state.options.auto_quest);
@@ -769,8 +846,78 @@
     renderCombat(state);
     renderEfficiency(state);
     renderWebhook(state);
+    try { renderDeaths(state); } catch (err) { console.error(err); }
+    try { renderDrops(state); } catch (err) { console.error(err); }
+    try { renderAvoidPlayers(state); } catch (err) { console.error(err); }
     if (state.hunt_error) toast(state.hunt_error);
     if (state.market_error) toast(state.market_error);
+  }
+
+
+  function formatDeathKiller(killer) {
+    if (!killer) return "未知";
+    if (killer.kind === "player") return "玩家 " + (killer.name || "未知");
+    const elite = killer.elite ? "精英" : "";
+    const name = killer.name || "怪物";
+    const level = killer.level != null ? " Lv" + killer.level : "";
+    return elite + name + level;
+  }
+
+  function renderDeaths(state) {
+    const box = $("deaths-box");
+    if (!box) return;
+    const data = state.deaths || { count: 0, recent: [] };
+    if ($("deaths-count")) $("deaths-count").textContent = "死亡次數：" + (data.count || 0);
+    const ul = $("deaths-list");
+    if (!ul) return;
+    ul.innerHTML = "";
+    (data.recent || []).forEach((entry) => {
+      const li = document.createElement("li");
+      const parts = [];
+      if (entry.time) parts.push(entry.time);
+      if (entry.map) parts.push(entry.map);
+      if (entry.x != null && entry.y != null) parts.push("(" + entry.x + "," + entry.y + ")");
+      const hp = (entry.hp_before != null || entry.max_hp != null)
+        ? ("死前 HP " + (entry.hp_before != null ? entry.hp_before : "?") + "/" + (entry.max_hp != null ? entry.max_hp : "?"))
+        : null;
+      if (hp) parts.push(hp);
+      parts.push("死於 " + formatDeathKiller(entry.killer));
+      if (entry.quest_mode) parts.push("任務中");
+      else if (entry.quest_mode === false) parts.push("練功");
+      if (entry.exp_before != null || entry.exp_after != null) {
+        let exp = "經驗 " + (entry.exp_before != null ? entry.exp_before : "?") + " → " + (entry.exp_after != null ? entry.exp_after : "?");
+        if (entry.exp_lost != null) exp += "（" + (entry.exp_lost > 0 ? "掉 " + entry.exp_lost : (entry.exp_lost === 0 ? "沒掉經驗" : "差 " + entry.exp_lost)) + "）";
+        parts.push(exp);
+      }
+      li.textContent = parts.join("　");
+      ul.appendChild(li);
+    });
+  }
+
+  function renderDrops(state) {
+    const box = $("drops-box");
+    if (!box) return;
+    const data = state.drops || { count: 0, recent: [] };
+    if ($("drops-count")) {
+      $("drops-count").textContent = "掉落紀錄：共 " + (data.count || 0) + " 件（疲勞 0% 時 " + (data.count_at_zero_fatigue || 0) + " 件）" +
+        "；本次擊殺 " + (data.session_kills || 0) + "（疲勞 0% 時 " + (data.session_kills_at_zero_fatigue || 0) + "）";
+    }
+    const ul = $("drops-list");
+    if (!ul) return;
+    ul.innerHTML = "";
+    (data.recent || []).forEach((entry) => {
+      const li = document.createElement("li");
+      const parts = [];
+      if (entry.time) parts.push(entry.time);
+      if (entry.map) parts.push(entry.map);
+      if (entry.x != null && entry.y != null) parts.push("(" + entry.x + "," + entry.y + ")");
+      parts.push((entry.item_name || "?") + (entry.quantity > 1 ? " ×" + entry.quantity : ""));
+      if (entry.rarity) parts.push(entry.rarity);
+      if (entry.monster_name) parts.push("來自 " + entry.monster_name + (entry.monster_level != null ? " Lv" + entry.monster_level : ""));
+      parts.push("疲勞 " + (entry.fatigue || "?"));
+      li.textContent = parts.join("　");
+      ul.appendChild(li);
+    });
   }
 
   function renderWebhook(state) {
@@ -780,6 +927,32 @@
     const key = $("webhook-key");
     if (key && document.activeElement !== key && !key.value) key.placeholder = hook.has_key ? "已儲存（留空表示不變）" : "尚未設定";
     if ($("webhook-status") && hook.last_result) $("webhook-status").textContent = "最近一次：" + hook.last_result;
+  }
+
+  function avoidStatusText(names) {
+    const list = Array.isArray(names) ? names.filter(Boolean) : [];
+    if (!list.length) return "尚未設定（空白＝不過濾）";
+    return "目前 " + list.length + " 人：" + list.join("、");
+  }
+
+  function renderAvoidPlayers(state) {
+    const box = $("avoid-players");
+    if (!box) return;
+    const names = Array.isArray(state.avoid_players) ? state.avoid_players : [];
+    if (document.activeElement !== box) box.value = names.join("\n");
+    if ($("avoid-status")) $("avoid-status").textContent = avoidStatusText(names);
+  }
+
+  async function saveAvoidPlayers() {
+    const box = $("avoid-players");
+    if (!box) return;
+    try {
+      const res = await api("/api/avoid_players", { avoid_players: box.value });
+      const names = res.avoid_players || [];
+      box.value = names.join("\n");
+      if ($("avoid-status")) $("avoid-status").textContent = avoidStatusText(names);
+      toast(names.length ? "已儲存過濾名單（" + names.length + " 人）" : "已清空過濾名單");
+    } catch (err) { toast(String(err.message || err)); }
   }
 
   function renderCombat(state) {
@@ -879,7 +1052,7 @@
   }
 
   $("tab-game").addEventListener("click", () => switchTab("game"));
-  $("tab-market").addEventListener("click", () => switchTab("market"));
+  $("tab-market").addEventListener("click", () => { switchTab("market"); fetchQuotes().catch((err) => toast(err.message)); });
   if ($("tab-character")) $("tab-character").addEventListener("click", () => switchTab("character"));
   $("btn-show-setup").addEventListener("click", () => {
     $("form-setup").hidden = false;
@@ -958,6 +1131,7 @@
   $("elite-potion-min").addEventListener("change", saveCombat);
   if ($("elite-view-range")) $("elite-view-range").addEventListener("change", saveCombat);
   if ($("opt-cluster")) $("opt-cluster").addEventListener("change", saveCombat);
+  if ($("btn-avoid-save")) $("btn-avoid-save").addEventListener("click", saveAvoidPlayers);
   if ($("opt-kite-elite")) $("opt-kite-elite").addEventListener("change", saveCombat);
   if ($("max-pull")) $("max-pull").addEventListener("change", saveCombat);
   $("btn-eff-reset").addEventListener("click", async () => {
@@ -1021,6 +1195,7 @@
       skip_vendetta: false, quest_reroll: false,
       quest_priority: $("opt-quest-priority") ? $("opt-quest-priority").checked : false,
       fast_quest: $("opt-fast-quest") ? $("opt-fast-quest").checked : false,
+      auto_cancel: $("opt-auto-cancel") ? $("opt-auto-cancel").checked : true,
       no_kite_level: $("no-kite-level") ? Number($("no-kite-level").value) : 30,
       auto_farm: $("opt-auto-farm") ? $("opt-auto-farm").checked : true,
       farm_target_level: $("farm-level") ? Number($("farm-level").value || 30) : 30
@@ -1044,7 +1219,7 @@
         skip_vendetta: false, quest_reroll: false,
         quest_priority: $("opt-quest-priority") ? $("opt-quest-priority").checked : false,
         fast_quest: $("opt-fast-quest") ? $("opt-fast-quest").checked : false,
-      no_kite_level: $("no-kite-level") ? Number($("no-kite-level").value) : 30,
+        auto_cancel: $("opt-auto-cancel") ? $("opt-auto-cancel").checked : true,
         no_kite_level: $("no-kite-level") ? Number($("no-kite-level").value) : 30,
         auto_farm: $("opt-auto-farm") ? $("opt-auto-farm").checked : true,
         farm_target_level: $("farm-level") ? Number($("farm-level").value || 30) : 30
@@ -1079,7 +1254,7 @@
       await refresh();
     } catch (err) { toast(err.message); await refresh(); }
   });
-  ["opt-quest-priority", "opt-fast-quest", "opt-auto-quest", "opt-task-limited", "opt-quest-map", "opt-auto-replace", "opt-skip-vendetta", "opt-quest-reroll", "opt-auto-farm", "farm-level", "no-kite-level"].forEach((id) => {
+  ["opt-quest-priority", "opt-fast-quest", "opt-auto-quest", "opt-auto-cancel", "opt-task-limited", "opt-quest-map", "opt-auto-replace", "opt-skip-vendetta", "opt-quest-reroll", "opt-auto-farm", "farm-level", "no-kite-level"].forEach((id) => {
     if ($(id)) $(id).addEventListener("change", async () => {
       try { await postQuestOptions(); } catch (err) { toast(err.message); }
     });
@@ -1097,6 +1272,22 @@
   $("btn-market-stop").addEventListener("click", async () => {
     try { await api("/api/market/stop", {}); await refresh(); } catch (err) { toast(err.message); }
   });
+  if ($("btn-quotes-refresh")) {
+    $("btn-quotes-refresh").addEventListener("click", async () => {
+      try {
+        await api("/api/market/refresh", {});
+        await fetchQuotes();
+        toast("已重新讀取上架");
+      } catch (err) { toast(err.message); }
+    });
+  }
+  if ($("quotes-query")) {
+    let quotesDelay = 0;
+    $("quotes-query").addEventListener("input", () => {
+      clearTimeout(quotesDelay);
+      quotesDelay = setTimeout(() => fetchQuotes().catch((err) => toast(err.message)), 300);
+    });
+  }
 
   if ($("minimap")) {
     $("minimap").addEventListener("click", async (ev) => {

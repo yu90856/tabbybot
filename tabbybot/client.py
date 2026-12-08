@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import websockets
 from eth_account import Account
@@ -345,18 +345,65 @@ def deliver_quest(
     return payload
 
 
-def fetch_shop(config: AppConfig, token: str) -> list[dict[str, Any]]:
-    url = config.api_base.rstrip("/") + "/shop"
-    headers = {
+def _shop_headers(config: AppConfig, token: str) -> dict[str, str]:
+    return {
         "Authorization": "Bearer " + token,
         "Accept": "application/json",
         "Content-Type": "application/json",
         "Origin": config.api_origin,
         "Referer": config.api_origin + "/",
     }
-    status, payload, _ = _json_request(url, method="GET", headers=headers, timeout=25)
+
+
+# GET-only official shop/auction paths. Mutating routes such as /shop/order,
+# /shop/list, /shop/unlist, /shop/listing-quote, /shop/submit and /shop/cancel-quote
+# are intentionally not included and must never be called.
+_OFFICIAL_GET_ALLOW = {
+    "/shop",
+    "/shop/listings",
+    "/shop/listing-settings",
+    "/shop/history",
+    "/shop/sales",
+    "/shop/trades",
+    "/english-auctions",
+    "/boss-auctions",
+}
+
+
+def fetch_shop_payload(config: AppConfig, token: str, query: dict[str, Any] | None = None) -> dict[str, Any]:
+    """GET /shop, including pagination and any extra keys (orders, settlements)."""
+    status, payload = fetch_official_get(config, token, "/shop", query=query, timeout=25)
     if status >= 400:
         raise ClientError(payload.get("message") or payload.get("code") or f"商城請求失敗 HTTP {status}")
+    return payload
+
+
+def fetch_official_get(
+    config: AppConfig,
+    token: str,
+    path: str,
+    query: dict[str, Any] | None = None,
+    timeout: int = 20,
+) -> tuple[int, dict[str, Any]]:
+    """Allow-listed official GET. Never sends a body."""
+    clean = "/" + str(path or "").strip().lstrip("/")
+    if clean not in _OFFICIAL_GET_ALLOW:
+        raise ClientError(f"拒絕非只讀路徑：{clean}")
+    url = config.api_base.rstrip("/") + clean
+    if query:
+        params = []
+        for key, value in query.items():
+            if value is None:
+                continue
+            params.append((str(key), str(value)))
+        if params:
+            url = url + "?" + urlencode(params)
+    status, payload, _ = _json_request(url, method="GET", headers=_shop_headers(config, token), timeout=timeout)
+    return status, payload
+
+
+def fetch_shop(config: AppConfig, token: str) -> list[dict[str, Any]]:
+    payload = fetch_shop_payload(config, token)
     products = payload.get("products", [])
     if not isinstance(products, list):
         raise ClientError("商城回應沒有商品列表")
@@ -401,6 +448,7 @@ class RealtimeSession:
             additional_headers={"Origin": self.config.origin},
             open_timeout=20,
             max_size=2**22,
+            ping_interval=None,  # app-level ping_watchdog is pause-aware; library pings are not
         )
         self.sequence = 0
         self.life = 0
@@ -472,15 +520,51 @@ class RealtimeSession:
             await ws.close()
 
 
+# After a VM/process pause, missed seconds are not a dead socket. Detect a clock
+# jump, send a fresh ping, and wait this long for a pong before dropping.
+_PAUSE_JUMP_SEC = 5.0
+_PONG_GRACE_AFTER_PAUSE_SEC = 15.0
+
+
 async def ping_watchdog(session: RealtimeSession, stop: asyncio.Event) -> None:
+    last_mono = time.monotonic()
+    last_wall = time.time()
+    grace_until = 0.0
     while not stop.is_set() and not session.closed:
         try:
             await asyncio.wait_for(stop.wait(), timeout=PING_INTERVAL_SEC)
             return
         except asyncio.TimeoutError:
             pass
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        mono_gap = now_mono - last_mono
+        wall_gap = now_wall - last_wall
+        last_mono, last_wall = now_mono, now_wall
         if session.closed or session.ws is None:
             return
+        if mono_gap > _PAUSE_JUMP_SEC or wall_gap > _PAUSE_JUMP_SEC:
+            session.note_pong()
+            grace_until = now_mono + _PONG_GRACE_AFTER_PAUSE_SEC
+            log.info(
+                "偵測到停頓（monotonic %.0f 秒、牆鐘 %.0f 秒），重送心跳並寬限 %s 秒。",
+                mono_gap, wall_gap, _PONG_GRACE_AFTER_PAUSE_SEC,
+            )
+            try:
+                await session.send_ping()
+            except Exception as exc:
+                log.warning("心跳送出失敗：%s", type(exc).__name__)
+                await session.close()
+                return
+            continue
+        if now_mono < grace_until:
+            try:
+                await session.send_ping()
+            except Exception as exc:
+                log.warning("心跳送出失敗：%s", type(exc).__name__)
+                await session.close()
+                return
+            continue
         if session.pong_is_stale() and session.last_pong_at:
             log.warning("超過 %s 秒沒有收到 pong，準備中斷。", PONG_TIMEOUT_SEC)
             await session.close()

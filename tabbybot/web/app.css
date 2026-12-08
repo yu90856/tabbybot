@@ -69,11 +69,13 @@ h2 { font-size: .82rem; letter-spacing: .08em; color: #c5d3cb; text-transform: n
 .warn { color: #e8c48a; }
 .error { color: #ff8e8e; margin: 10px 0 0; }
 label { display: block; margin: 12px 0; color: #c9d5cd; font-size: .86rem; }
-input[type=password], input[type=text], input[type=number] {
+input[type=password], input[type=text], input[type=number], textarea {
   width: 100%; margin-top: 6px; padding: 11px 12px;
   background: #121815; border: 1px solid #3a4740; border-radius: 10px;
+  color: inherit; font: inherit;
 }
-input:focus { outline: 2px solid #2a8a55; border-color: transparent; }
+textarea { resize: vertical; min-height: 88px; line-height: 1.45; }
+input:focus, textarea:focus { outline: 2px solid #2a8a55; border-color: transparent; }
 .primary, .danger, .secondary, .ghost {
   border-radius: 10px; padding: 11px 14px; font-weight: 650;
 }
@@ -277,3 +279,18 @@ canvas#minimap { cursor: crosshair; }
 .bag-grid { grid-template-columns: repeat(auto-fill, minmax(56px, 64px)); }
 .legend .ring.cluster { border-color: rgba(255,207,90,0.85); width: 12px; height: 12px; }
 #update-bar[hidden] { display: none !important; }
+
+.deaths { margin-top: 8px; }
+.death-list {
+  list-style: none; margin: 4px 0 0; padding: 0;
+  max-height: 12em; overflow: auto;
+  font-size: .78rem; color: var(--muted);
+}
+.death-list li { padding: 4px 0; border-bottom: 1px solid #2a332e; line-height: 1.45; }
+
+#quotes-limits { color: #c9b48a; }
+#quotes-stats { margin-top: 8px; }
+#quotes-groups td, #quotes-listings td, #quotes-trades td { font-size: .82rem; }
+.badge.inferred { background: #3a2d16; color: #f0d7a0; }
+.badge.settlement { background: #16351f; color: #9be7a8; }
+.badge.expired { background: #2a2f33; color: #c5ccd1; }

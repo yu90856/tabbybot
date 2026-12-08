@@ -125,22 +125,29 @@ class LearnedGrid:
         return len(drop)
 
     def learn_rejection(self, valid: Point, toward: Point) -> int:
-        """Server put us back at `valid` while we were heading to `toward`."""
+        """Server put us back at `valid` while we were heading to `toward`.
+
+        Mark a short band ahead (and one cell to each side) so the next A* path
+        actually leaves the wall, not a single 16 px cell the straight line can miss.
+        """
         self.mark_ok(*valid)
         dx, dy = toward[0] - valid[0], toward[1] - valid[1]
         dist = math.hypot(dx, dy)
         if dist < 1e-6:
             return 0
         ux, uy = dx / dist, dy / dist
+        px, py = -uy, ux
         start = cell_of(*valid)
         added = 0
-        for ahead in (10.0, 18.0):  # exactly one fine cell, right where the step was refused
-            px, py = valid[0] + ux * ahead, valid[1] + uy * ahead
-            if cell_of(px, py) == start:
-                continue
-            if self.mark_blocked(px, py):
-                added += 1
-            break
+        for ahead in (10.0, 18.0, 28.0, 40.0):
+            sides = (0.0, 16.0, -16.0) if ahead <= 18.0 else (0.0,)
+            for side in sides:
+                x = valid[0] + ux * ahead + px * side
+                y = valid[1] + uy * ahead + py * side
+                if cell_of(x, y) == start:
+                    continue
+                if self.mark_blocked(x, y):
+                    added += 1
         self.save()
         return added
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import threading
 import time
 from datetime import date
@@ -17,6 +18,7 @@ from tabbybot.client import (
     QuestLimitReached,
     RealtimeSession,
     accept_quest,
+    cancel_quest,
     claim_defeat,
     fetch_quest_board,
     fetch_quests,
@@ -46,6 +48,9 @@ from tabbybot.constants import (
     TRAVEL_RESULT_TIMEOUT_SEC,
     TRAVEL_RETRY_SEC,
     TRAVEL_SYNC_WAIT_SEC,
+    TRAVEL_DISTANCE_REWALK_HITS,
+    TRAVEL_DISTANCE_RELOGIN_SEC,
+    WATCHDOG_RELOGIN_MIN_SEC,
     WAYPOINT_ARRIVE_CHASE,
     WAYPOINT_ARRIVE_PATROL,
     ATTACK_ERROR_TEXT,
@@ -133,9 +138,13 @@ from tabbybot.quests import (
     format_quest_rows,
     has_active_auto_kill_quest,
     has_active_monster_quest,
+    is_accepted_auto_cancel_quest,
+    is_available,
+    should_auto_cancel_quest,
     is_active_monster_quest,
     is_monster_quest,
     monster_matches_active_quest,
+    objective_type,
     pick_next_auto_kill_quest,
     quest_id,
     quest_map_id,
@@ -163,6 +172,7 @@ from tabbybot.protocol import (
     monster_map_id,
     parse_welcome,
 )
+from tabbybot import deaths as deathlog
 
 log = logging.getLogger(__name__)
 combat_log = logging.getLogger("tabbybot.combat")   # human-readable lines for the GUI
@@ -433,6 +443,15 @@ class HuntController:
         self.status = "等待世界資料"
         self.attack_speed_percent = 0.0
         self._respawn_sent = False
+        self._seen_alive = False
+        self._big_hit_events: list[tuple[float, int, list]] = []
+        self._bounce = None
+        self._bounce_times: list[float] = []
+        self._bounce_block_until = 0.0
+        self._avoid = None
+        self._inv_probe = None
+        self._death_logged = False
+        self._pending_exp_death_time: str | None = None
         self.last_move_at = 0.0
         self.patrol_last_at = 0.0
         self.chase_last_at = 0.0
@@ -452,6 +471,7 @@ class HuntController:
         self.learned_blocks = 0
         self._travel_stuck_anchor: tuple[float, float] | None = None
         self._travel_stuck_since = 0.0
+        self._detour_index = 0
         self.farm_hold: tuple[int, float] | None = None
         self._spot_visits: dict[tuple[int, int, int], float] = {}
         self._patrol_note: tuple | None = None  # (map, until): grind here, travel blocked
@@ -521,6 +541,11 @@ class HuntController:
         self.travel_quest_id = 0
         self.travel_retry_after = 0.0
         self.travel_final_target: int | None = None
+        self._travel_dist_hits = 0
+        self._travel_dist_since = 0.0
+        self._travel_dist_last = 0.0
+        self._travel_force_rewalk = False
+        self.stuck_relogin_requested = False
         self.travel_quest_id = 0
         self.quests: list[dict[str, Any]] = []
         self.auto_quest = False
@@ -550,11 +575,13 @@ class HuntController:
         self._stamina_mode = ""
         self.quest_priority = False
         self.fast_quest = False
+        self.auto_cancel = True
         self.auto_replace = False
         self.skip_vendetta = False
         self.quest_reroll = False
         self.no_kite_level = KITE_NO_KITE_MAX_LEVEL
-        self.vendetta_cancelled_ids: set[int] = set()
+        self.auto_cancelled_ids: set[int] = set()
+        self.vendetta_cancelled_ids = self.auto_cancelled_ids
         self.pending_delivery: dict[str, Any] | None = None
         self.skipped_quest_ids: set[int] = set()
         self.auto_farm = True
@@ -626,9 +653,16 @@ class HuntController:
         self.efficiency = EfficiencyTracker(None)
         self._engage: dict[str, Any] | None = None
         self._own_hit_ids: set[str] = set()
+        self._other_hit_at: dict[str, float] = {}  # 他人打某隻怪的最後時間（BOT-5 不搶怪）
+        self._other_hit_who: dict[str, tuple[str, str]] = {}  # eid -> (attacker_id, name)
+        self.avoid_players: list[str] = []
+        self._avoid_keys: set[str] = set()
         self._recorded_kills: set[str] = set()
         self.quest_kills = 0
         self._quest_progress: dict[Any, int] = {}
+        self.recent_kills: deque = deque(maxlen=300)  # drop log: who we killed, where, when
+        self.kill_serial = 0
+        self._noted_kill_ids: set[str] = set()
 
     @property
     def hunt_map(self) -> int:
@@ -641,6 +675,11 @@ class HuntController:
             self.packet_types[key] = 0
         if key in self.packet_types:
             self.packet_types[key] += 1
+        try:
+            from tabbybot import drops as _drops
+            _drops.observe_packet(packet)
+        except Exception:
+            pass
         if kind != "snapshot" and isinstance(packet.get("rewards"), list):
             self._ingest_rewards(packet["rewards"])
         if kind == "error" and packet.get("code") == "login_required":
@@ -690,8 +729,12 @@ class HuntController:
     def _on_snapshot(self, packet: dict[str, Any]) -> None:
         self.last_snapshot_at = time.monotonic()
         previous_potions = self.self_state.get("healthPotions")
+        prev_hp = self._last_hp
+        prev_exp = self._current_exp()
         self.self_state = merge_self_state(self.self_state, packet)
         self._track_damage(time.monotonic())
+        self._maybe_record_death(prev_hp, prev_exp, packet)
+        self._bounce_probe(time.monotonic())
         if isinstance(packet.get("self"), dict) and ("experience" in packet["self"] or "exp" in packet["self"]):
             from tabbybot.efficiency import extract_experience
             exp = extract_experience(self.self_state)
@@ -775,7 +818,64 @@ class HuntController:
         if self.is_dead and not self._respawn_sent:
             self.status = "角色陣亡，準備復活"
 
+    def note_kill(self, encounter_id: str, monster: dict[str, Any] | None = None) -> None:
+        """Remember one kill (for attributing drops). Safe to call twice for the same monster."""
+        try:
+            if encounter_id in self._noted_kill_ids:
+                return
+            if len(self._noted_kill_ids) > 5000:
+                self._noted_kill_ids.clear()
+            self._noted_kill_ids.add(encounter_id)
+            monster = monster if isinstance(monster, dict) else {}
+            pos = self.position
+            map_id = pos.map_id if pos is not None else None
+            self.kill_serial += 1
+            self.recent_kills.append({
+                "t": time.time(), "id": str(encounter_id)[:8],
+                "name": monster_display_name(monster) if monster else None,
+                "level": monster.get("level"),
+                "map": MAP_NAMES.get(int(map_id)) if map_id is not None else None,
+                "x": int(round(monster["x"])) if isinstance(monster.get("x"), (int, float)) else (int(round(pos.x)) if pos is not None else None),
+                "y": int(round(monster["y"])) if isinstance(monster.get("y"), (int, float)) else (int(round(pos.y)) if pos is not None else None),
+            })
+        except Exception:
+            pass
+
+    def _apply_claimed(self, claimed) -> None:
+        if not claimed:
+            return
+        try:
+            from tabbybot import drops as _drops
+            _drops.raw_note("claim_defeat", claimed, 8)
+        except Exception:
+            pass
+        quests = extract_quests(claimed)
+        if quests:
+            self.update_quests(quests)
+        else:
+            self._quests_dirty = True
+
+    def _claim_in_thread(self, token: str, encounter_id: str) -> None:
+        """claim_defeat does blocking HTTP; keep it off the asyncio loop so pongs/combat never wait on it."""
+        def run() -> None:
+            try:
+                claimed = claim_defeat(self.config, token, encounter_id)
+            except Exception:
+                log.warning("領取擊敗獎勵時發生錯誤")
+                claimed = None
+            if claimed:
+                self._claim_results.append(claimed)
+        threading.Thread(target=run, daemon=True, name="tabbybot-claim").start()
+
     def _ingest_rewards(self, rewards: list) -> None:
+        results = getattr(self, "_claim_results", None)
+        if results is None:
+            results = self._claim_results = []
+        while results:
+            try:
+                self._apply_claimed(results.pop(0))
+            except Exception:
+                pass
         for reward in rewards:
             if not isinstance(reward, dict):
                 continue
@@ -786,6 +886,7 @@ class HuntController:
                 if fresh:
                     self.claimed.add(encounter_id)
                     self.kills += 1
+                    self.note_kill(encounter_id, self.monsters.monsters.get(encounter_id))
                     if encounter_id in self._own_counted:  # already counted from HP reaching 0
                         self._own_counted.discard(encounter_id)
                         self.own_kills = max(0, self.own_kills - 1)
@@ -793,17 +894,7 @@ class HuntController:
                     self._record_engaged_kill(time.monotonic())
                 if fresh:
                     if self._claim_token:
-                        try:
-                            claimed = claim_defeat(self.config, self._claim_token, encounter_id)
-                        except Exception:
-                            log.warning("領取擊敗獎勵時發生錯誤")
-                            claimed = None
-                        if claimed:
-                            quests = extract_quests(claimed)
-                            if quests:
-                                self.update_quests(quests)
-                            else:
-                                self._quests_dirty = True
+                        self._claim_in_thread(self._claim_token, encounter_id)
 
     def _on_movement_error(self, packet: dict[str, Any]) -> None:
         position = packet.get("position")
@@ -876,7 +967,6 @@ class HuntController:
         name = MAP_NAMES.get(dest, dest) if dest else "目標地圖"
         here = MAP_NAMES.get(self.position.map_id, self.position.map_id)
         self._clear_travel()
-        self._travel_stuck_anchor = None
         self.travel_retry_after = now + FARM_HOLD_SEC
         self.farm_hold = (self.position.map_id, now + FARM_HOLD_SEC)
         learned_grid(self.position.map_id).save(force=True)
@@ -911,11 +1001,15 @@ class HuntController:
             revision = int(packet.get("revision", self.position.revision))
             self.position, _ = apply_server_position(self.position, map_id, x, y, revision, ignore_stale=False)
             self._note_accepted_position(time.monotonic())
+            debug_log.debug("切圖結果封包 raw=%s", packet)
+            if getattr(self, "_bounce", None) is not None:
+                self._finish_bounce(time.monotonic())
             arrived = MAP_NAMES.get(map_id, map_id)
             self.status = f"已進入 {arrived}"
             self.activity = f"已進入 {arrived}"
             log.info("已進入 %s。", arrived)
             self.stop_routes()
+            self._reset_travel_distance_rejects()
             self._clear_travel()
             return
         reason = packet.get("reason", "未知原因")
@@ -944,8 +1038,30 @@ class HuntController:
                 retry = max(TRAVEL_RETRY_SEC, float(packet["retryAfter"]))
         except (TypeError, ValueError):
             pass
+        now = time.monotonic()
+        code = str(reason or "")
+        if code in {"distance", "too_far"}:
+            if not self._travel_dist_since or now - self._travel_dist_last > 30.0:
+                self._travel_dist_since = now
+                self._travel_dist_hits = 0
+            self._travel_dist_hits += 1
+            self._travel_dist_last = now
+            if self._travel_dist_since and now - self._travel_dist_since >= TRAVEL_DISTANCE_RELOGIN_SEC:
+                self._clear_travel()
+                self.queue_stuck_relogin("切圖連續被拒：距離不足已超過 3 分鐘", now)
+                return
+            if self._travel_dist_hits >= TRAVEL_DISTANCE_REWALK_HITS:
+                self._travel_force_rewalk = True
+                self._clear_travel()
+                self.travel_retry_after = now
+                self.status = "切圖距離被拒多次，改用伺服器座標重新走向入口"
+                self.activity = self.status
+                log.info("%s", self.status)
+                return
+        else:
+            self._reset_travel_distance_rejects()
         self._clear_travel()
-        self.travel_retry_after = time.monotonic() + retry
+        self.travel_retry_after = now + retry
 
     @property
     def is_dead(self) -> bool:
@@ -953,6 +1069,227 @@ class HuntController:
             return True
         hp = self._hp_value()
         return hp is not None and hp <= 0
+
+    def _in_quest_mode(self) -> bool:
+        if self.defer_quests_for_stamina():
+            return False
+        if self.daily_mode or self.quest_map_target:
+            return True
+        return bool(
+            (self.auto_quest or self.quest_first or self.quest_map_auto)
+            and has_active_monster_quest(self.quests)
+            and not self.quota_reached()
+        )
+
+    def _current_exp(self) -> int | None:
+        from tabbybot.efficiency import extract_experience
+        got = extract_experience(self.self_state)
+        if got is not None:
+            return int(got[1])
+        last = getattr(self.efficiency, "_last_exp", None)
+        if last is not None:
+            try:
+                return int(last[1])
+            except (TypeError, ValueError, IndexError):
+                pass
+        for key in ("experience", "exp"):
+            try:
+                value = self.self_state.get(key)
+                if value is not None:
+                    return int(value)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def _character_level(self) -> int | None:
+        from tabbybot.efficiency import extract_experience
+        got = extract_experience(self.self_state)
+        if got is not None and got[0]:
+            return int(got[0])
+        for key in ("level", "characterLevel"):
+            try:
+                value = int(self.self_state.get(key) or 0)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return value
+        last = getattr(self.efficiency, "_last_exp", None)
+        if last is not None:
+            try:
+                value = int(last[0])
+            except (TypeError, ValueError, IndexError):
+                value = 0
+            if value > 0:
+                return value
+        return None
+
+    def _monster_brief(self, monster: dict[str, Any] | None, encounter_id: str | None = None) -> dict[str, Any] | None:
+        if not isinstance(monster, dict):
+            return None
+        display = monster_display_name(monster)
+        level = monster_level(monster)
+        name = display
+        if level is not None and name.endswith(f" Lv{level}"):
+            name = name[: -len(f" Lv{level}")].strip()
+        brief = {
+            "kind": "mob",
+            "name": name,
+            "level": level,
+            "elite": self.is_elite(monster),
+        }
+        if encounter_id:
+            brief["id"] = str(encounter_id)[:8]
+        return brief
+
+    def _current_target_brief(self) -> dict[str, Any] | None:
+        encounter_id = self.attack_target or self.chase_target
+        if not encounter_id and self._engage:
+            encounter_id = self._engage.get("id")
+        if encounter_id and encounter_id in self.monsters.monsters:
+            return self._monster_brief(self.monsters.monsters[encounter_id], encounter_id)
+        if self._engage:
+            name = self._engage.get("name")
+            if name:
+                return {
+                    "kind": "mob",
+                    "name": str(name),
+                    "level": self._engage.get("level"),
+                    "elite": bool(self._engage.get("elite")),
+                    "id": str(self._engage.get("id") or "")[:8] or None,
+                }
+        return None
+
+    def _describe_killer(self) -> dict[str, Any] | None:
+        pos = self.position
+        if self.last_damage_source == "player" and pos is not None:
+            best = None
+            best_d = 1e9
+            for peer in self.peers.on_map(pos.map_id):
+                if peer.get("kind") != "player":
+                    continue
+                if self.player_id is not None and str(peer.get("id")) == str(self.player_id):
+                    continue
+                try:
+                    dist = math.dist((pos.x, pos.y), (float(peer["x"]), float(peer["y"])))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if dist < best_d:
+                    best, best_d = peer, dist
+            if best is not None:
+                return {"kind": "player", "name": best.get("name") or "玩家", "id": best.get("id")}
+        for encounter_id in (
+            (self._engage or {}).get("id"),
+            self.attack_target,
+            self.chase_target,
+        ):
+            if encounter_id and encounter_id in self.monsters.monsters:
+                brief = self._monster_brief(self.monsters.monsters[encounter_id], encounter_id)
+                if brief:
+                    return brief
+        if self._engage:
+            brief = self._current_target_brief()
+            if brief:
+                return brief
+        if pos is not None:
+            best = None
+            best_id = None
+            best_d = 1e9
+            for encounter_id, monster in self.monsters.living_on_map(pos.map_id):
+                try:
+                    dist = math.dist((pos.x, pos.y), (float(monster["x"]), float(monster["y"])))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if dist < best_d:
+                    best, best_id, best_d = monster, encounter_id, dist
+            if best is not None:
+                return self._monster_brief(best, best_id)
+        return self._current_target_brief()
+
+    def _fresh_exp_from_packet(self, packet: dict[str, Any] | None) -> int | None:
+        if not isinstance(packet, dict):
+            return None
+        incoming = packet.get("self")
+        if not isinstance(incoming, dict):
+            return None
+        if "experience" not in incoming and "exp" not in incoming:
+            return None
+        return self._current_exp()
+
+    def _fill_pending_death_exp(self, packet: dict[str, Any] | None) -> None:
+        stamp = getattr(self, "_pending_exp_death_time", None)
+        if not stamp:
+            return
+        exp_after = self._fresh_exp_from_packet(packet)
+        if exp_after is None:
+            return
+        updated = deathlog.update_by_time(stamp, {"exp_after": exp_after})
+        self._pending_exp_death_time = None
+        if updated is not None:
+            lost = updated.get("exp_lost")
+            log.info("死亡經驗：死前 %s，死後 %s，差額 %s",
+                     updated.get("exp_before"), exp_after, lost)
+
+    def _maybe_record_death(self, hp_before: int | None, exp_before: int | None,
+                            packet: dict[str, Any] | None = None) -> None:
+        if not self.is_dead:
+            self._seen_alive = True
+            self._death_logged = False
+            self._fill_pending_death_exp(packet)
+            return
+        if not getattr(self, "_seen_alive", False):
+            # Reconnected already dead: do not count the same death again.
+            self._death_logged = True
+            self._fill_pending_death_exp(packet)
+            return
+        if getattr(self, "_death_logged", False):
+            self._fill_pending_death_exp(packet)
+            return
+        self._death_logged = True
+        pos = self.position
+        try:
+            max_hp = int(self.self_state.get("maxHealth"))
+        except (TypeError, ValueError):
+            max_hp = None
+        if hp_before is not None:
+            try:
+                hp_before = int(hp_before)
+            except (TypeError, ValueError):
+                hp_before = None
+        exp_after = self._fresh_exp_from_packet(packet)
+        entry = {
+            "time": deathlog.now_taipei(),
+            "map": MAP_NAMES.get(pos.map_id, str(pos.map_id)) if pos else None,
+            "map_id": pos.map_id if pos else None,
+            "x": int(round(pos.x)) if pos else None,
+            "y": int(round(pos.y)) if pos else None,
+            "hp_before": hp_before,
+            "max_hp": max_hp,
+            "killer": self._describe_killer(),
+            "target": self._current_target_brief(),
+            "level": self._character_level(),
+            "quest_mode": self._in_quest_mode(),
+            "nearby_players": self._nearby_players_brief(1000.0),
+            "big_hit_max": max([e[1] for e in self._big_hit_events] or [0]),
+            "exp_before": exp_before,
+            "exp_after": exp_after,
+            "exp_lost": (int(exp_before) - int(exp_after)) if exp_before is not None and exp_after is not None else None,
+            "source": "live",
+        }
+        deathlog.append_death(entry)
+        if exp_after is None:
+            self._pending_exp_death_time = entry["time"]
+        else:
+            self._pending_exp_death_time = None
+        payload = deathlog.state_payload()
+        killer = entry.get("killer") or {}
+        killer_text = killer.get("name") or "未知"
+        if killer.get("kind") == "player":
+            killer_text = f"玩家 {killer_text}"
+        elif killer.get("level") is not None:
+            killer_text = f"{killer_text} Lv{killer.get('level')}"
+        log.info("已記錄死亡 #%s：%s (%s,%s) 死於 %s",
+                 payload["count"], entry.get("map") or "未知地圖",
+                 entry.get("x"), entry.get("y"), killer_text)
 
     def stop_routes(self) -> None:
         self.chase_route = []
@@ -1213,11 +1550,33 @@ class HuntController:
             log.info("%s", text)
 
     def _on_hit(self, hit: dict[str, Any], attacker: Any = None) -> None:
+        if self.player_id is not None and attacker is not None:
+            try:
+                if int(attacker) != int(self.player_id):
+                    debug_log.debug("他人 hit 封包 attacker=%s raw=%s", attacker, hit)
+                    _om = hit.get("monster")
+                    if _om:
+                        eid = str(_om)
+                        self._other_hit_at[eid] = time.monotonic()
+                        aname = ""
+                        try:
+                            mid = self.position.map_id if self.position is not None else None
+                            if mid is not None:
+                                for peer in self.peers.on_map(mid):
+                                    if str(peer.get("id")) == str(attacker):
+                                        aname = str(peer.get("name") or "")
+                                        break
+                        except Exception:
+                            aname = ""
+                        self._other_hit_who[eid] = (str(attacker), aname)
+            except (TypeError, ValueError):
+                pass
         victim = hit.get("player", hit.get("target", hit.get("targetPlayer", hit.get("victim"))))
         if self.player_id is not None and victim is not None and "monster" not in hit:
             try:
                 if int(victim) == int(self.player_id) and attacker is not None and int(attacker) != int(self.player_id):
                     self._player_hit_at = time.monotonic()
+                    self._trigger_bounce(self._player_hit_at, "PvP 命中封包")
                     return
             except (TypeError, ValueError):
                 pass
@@ -1446,6 +1805,7 @@ class HuntController:
             "stamina_percent": self.stamina_percent(),
             "quest_priority": bool(self.quest_priority),
             "fast_quest": bool(self.fast_quest),
+            "auto_cancel": bool(getattr(self, "auto_cancel", True)),
             "auto_quest": self.auto_quest,
             "task_limited": self.task_limited,
             "quest_map_auto": self.quest_map_auto,
@@ -1495,10 +1855,129 @@ class HuntController:
             return False
         if self.config.hunt.elite_only and str(monster.get("monsterRank", "")).upper() != "ELITE":
             return False
-        limited = (self.task_limited or self.quest_first) and has_active_monster_quest(self.quests)
+        # 先練功時不要用進行中的任務地圖過濾目標，否則雪原熊貓會被西部荒野任務全部濾掉。
+        limited = (
+            (self.task_limited or self.quest_first)
+            and has_active_monster_quest(self.quests)
+            and not self.defer_quests_for_stamina()
+        )
         if not monster_matches_active_quest(self.quests, monster, limited=limited):
             return False
         return True
+
+    OTHER_HIT_HOLD_SEC = 30.0
+
+    AVOID_PLAYER_SITE_RADIUS = 250.0  # 過濾名單玩家靠近怪堆／單隻的判定距離
+    _GENERIC_PEER_NAMES = frozenset({"玩家", "player", "unknown", ""})
+
+    def apply_avoid_players(self, names: list[str] | tuple[str, ...] | None) -> None:
+        cleaned: list[str] = []
+        keys: set[str] = set()
+        seen: set[str] = set()
+        for raw in names or []:
+            s = str(raw).strip()
+            if not s:
+                continue
+            key = s.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            cleaned.append(s)
+            keys.add(key)
+        self.avoid_players = cleaned
+        self._avoid_keys = keys
+
+    def _token_is_listed(self, *values: Any) -> bool:
+        if not self._avoid_keys:
+            return False
+        for value in values:
+            s = str(value or "").strip().casefold()
+            if s and s in self._avoid_keys:
+                return True
+        return False
+
+    def _peer_is_listed(self, peer: dict[str, Any]) -> bool:
+        name = str(peer.get("name") or "").strip()
+        tokens = [peer.get("id")]
+        if name.casefold() not in self._GENERIC_PEER_NAMES:
+            tokens.append(name)
+        return self._token_is_listed(*tokens)
+
+    def _hit_by_listed(self, encounter_id: str, now: float) -> bool:
+        """這隻怪在 30 秒內被過濾名單上的玩家打過。"""
+        if not self._avoid_keys:
+            return False
+        t = self._other_hit_at.get(encounter_id)
+        if t is None or now - t >= self.OTHER_HIT_HOLD_SEC:
+            return False
+        who = self._other_hit_who.get(encounter_id)
+        if not who:
+            return False
+        pid, name = who
+        if self._token_is_listed(pid, name):
+            return True
+        if self.position is None:
+            return False
+        for peer in self.peers.on_map(self.position.map_id):
+            if str(peer.get("id")) == str(pid) and self._peer_is_listed(peer):
+                return True
+        return False
+
+    def _listed_near_point(self, x: float, y: float, radius: float) -> bool:
+        if not self._avoid_keys or self.position is None:
+            return False
+        for peer in self.peers.on_map(self.position.map_id):
+            if peer.get("kind") != "player":
+                continue
+            if self.player_id is not None and str(peer.get("id")) == str(self.player_id):
+                continue
+            if not self._peer_is_listed(peer):
+                continue
+            try:
+                if math.dist((x, y), (float(peer["x"]), float(peer["y"]))) <= radius:
+                    return True
+            except (KeyError, TypeError, ValueError):
+                continue
+        return False
+
+    def _site_avoided(self, site: Any) -> bool:
+        """過濾名單玩家在這堆附近，或 30 秒內打過這堆裡的怪。整堆不搶。"""
+        if not self._avoid_keys or site is None:
+            return False
+        try:
+            radius = max(self.AVOID_PLAYER_SITE_RADIUS, float(self.cluster_ring(site)) + 150.0)
+        except Exception:
+            radius = self.AVOID_PLAYER_SITE_RADIUS
+        try:
+            if self._listed_near_point(float(site.x), float(site.y), radius):
+                return True
+        except (TypeError, ValueError):
+            pass
+        now = time.monotonic()
+        for eid in getattr(site, "alive", ()):
+            if self._hit_by_listed(str(eid), now):
+                return True
+        return False
+
+    def _other_contested(self, encounter_id: str, monster: dict[str, Any], now: float) -> bool:
+        """別的玩家正在（或 30 秒內剛）打這隻怪。我們已經在打、且目前鎖定的那隻不算。"""
+        if encounter_id == self.attack_target and encounter_id in self._own_hit_ids:
+            return False
+        rec = self._other_hit_at
+        t = rec.get(encounter_id)
+        if t is None and encounter_id not in self._own_hit_ids:
+            try:
+                if "maxHealth" in monster and int(monster.get("health", 0)) < int(monster["maxHealth"]):
+                    rec[encounter_id] = t = now  # 看到時就已經掉血：視為有人在打
+            except (TypeError, ValueError):
+                pass
+        if t is None:
+            return False
+        if len(rec) > 3000:
+            for k in [k for k, v in rec.items() if now - v > 120.0]:
+                rec.pop(k, None)
+                self._other_hit_who.pop(k, None)
+        return now - t < self.OTHER_HIT_HOLD_SEC
 
     def candidates(self) -> list[tuple[float, str, dict[str, Any]]]:
         if self.position is None:
@@ -1511,8 +1990,12 @@ class HuntController:
         if not self._hunting_map12():
             for site in getattr(self.clusters, "sites", ()):
                 try:
-                    if self._site_contested(site):
-                        self._contested_until[site.id] = now_c + 90.0  # 看得到的堆有人打就整堆不碰
+                    av0 = getattr(self, "_avoid", None)
+                    if (av0 and av0[0] == self.position.map_id and now_c < av0[3]
+                            and math.dist((site.x, site.y), (av0[1], av0[2])) <= self.AVOID_RADIUS + 150.0):
+                        self._contested_until[site.id] = now_c + 30.0
+                    if self._site_contested(site) or self._site_avoided(site):
+                        self._contested_until[site.id] = now_c + 90.0  # 看得到的堆有人打／過濾名單在就整堆不碰
                 except Exception:
                     pass
         mg = getattr(self, "_mem_goal", None)
@@ -1538,9 +2021,30 @@ class HuntController:
                 continue
             if getattr(self, "_drop_skip", {}).get(encounter_id, 0) > time.monotonic():
                 continue
+            if self._hit_by_listed(encounter_id, now_c):
+                continue  # 過濾名單打過的單隻不碰（已鎖定的也不繼續搶）
+            if self._other_contested(encounter_id, monster, now_c):
+                continue  # 別人正在打的怪不碰（他們離開 30 秒以上才算）
+            if self._avoid_keys:
+                try:
+                    if self._listed_near_point(float(monster["x"]), float(monster["y"]), self.AVOID_PLAYER_SITE_RADIUS):
+                        continue  # 過濾名單玩家就在這隻旁邊，不搶
+                except (KeyError, TypeError, ValueError):
+                    pass
             distance = monster_distance(self.position, monster)
             if math.isfinite(distance):
                 rows.append((distance, encounter_id, monster))
+        av = getattr(self, "_avoid", None)
+        if av and rows and self.position is not None and av[0] == self.position.map_id and time.monotonic() < av[3]:
+            far = []
+            for item in rows:
+                try:
+                    if math.dist((float(item[2]["x"]), float(item[2]["y"])), (av[1], av[2])) > self.AVOID_RADIUS:
+                        far.append(item)
+                except (KeyError, TypeError, ValueError):
+                    far.append(item)
+            if far:
+                rows = far  # 優先打離攻擊者最後位置遠的怪
         if self.auto_farm and rows and self.overlevel_kite and self.is_ranged():
             target = self.farm_target_level
             now_t = time.monotonic()
@@ -1568,7 +2072,11 @@ class HuntController:
             target = self.farm_target_level
             rows.sort(key=lambda item: level_sort_key(monster_level(item[2]), target, item[0]))
             diffs = [abs(lvl - target) for lvl in (monster_level(item[2]) for item in rows) if lvl is not None]
-            quest_active = (self.task_limited or self.quest_first) and has_active_monster_quest(self.quests)
+            quest_active = (
+                (self.task_limited or self.quest_first)
+                and has_active_monster_quest(self.quests)
+                and not self.defer_quests_for_stamina()
+            )
             if diffs and not quest_active and not self.farm_hold_active():
                 # 練功等級 is exact: only that Lv band (Lv30 -> 30–39), elites included only if in band.
                 from tabbybot.efficiency import level_band as _band
@@ -1629,11 +2137,186 @@ class HuntController:
         self.travel_sent_at = 0.0
         self.travel_last_at = 0.0
 
+    def _reset_travel_distance_rejects(self) -> None:
+        self._travel_dist_hits = 0
+        self._travel_dist_since = 0.0
+        self._travel_dist_last = 0.0
+        self._travel_force_rewalk = False
+
+    def _portal_rewalk_offset(
+        self, start: tuple[float, float], portal: tuple[float, float]
+    ) -> tuple[float, float] | None:
+        # Nearby walkable point so we can approach the portal from a fresh position.
+        map_id = int(self.position.map_id) if self.position is not None else 0
+        nav = None
+        try:
+            from tabbybot.navigation import navigator_for
+            nav = navigator_for(map_id)
+        except Exception:
+            nav = None
+        angles = (0.0, 90.0, 180.0, 270.0, 45.0, 135.0, 225.0, 315.0)
+        for radius in (96.0, 64.0, 128.0):
+            for deg in angles:
+                rad = math.radians(deg)
+                point = (round(start[0] + math.cos(rad) * radius, 2),
+                         round(start[1] + math.sin(rad) * radius, 2))
+                if nav is None or nav.walkable(*point):
+                    return point
+        return (round(portal[0] + 64.0, 2), round(portal[1], 2))
+
+    def queue_stuck_relogin(self, reason: str, now: float | None = None) -> None:
+        # Hunt-loop relogin after a travel dead-end. Respects the 60s minimum.
+        now = time.monotonic() if now is None else now
+        last = float(self._last_relogin_started_at or 0.0)
+        if last and now - last < WATCHDOG_RELOGIN_MIN_SEC:
+            wait = WATCHDOG_RELOGIN_MIN_SEC - (now - last)
+            self.travel_retry_after = now + wait
+            self.status = f"{reason}；{int(wait) + 1} 秒後再重登"
+            log.info("%s", self.status)
+            return
+        self.stuck_relogin_requested = True
+        self.status = f"{reason}，準備重新登入"
+        log.warning("%s", self.status)
+
+    def _same_heading(
+        self,
+        here: tuple[float, float],
+        point: tuple[float, float],
+        toward: tuple[float, float] | None,
+        *,
+        cosine: float = 0.65,
+    ) -> bool:
+        if toward is None:
+            return False
+        ax, ay = point[0] - here[0], point[1] - here[1]
+        bx, by = toward[0] - here[0], toward[1] - here[1]
+        an, bn = math.hypot(ax, ay), math.hypot(bx, by)
+        if an < 1e-6 or bn < 1e-6:
+            return False
+        return (ax * bx + ay * by) / (an * bn) >= cosine
+
+    def _pick_offset_detour(
+        self,
+        here: tuple[float, float],
+        toward: tuple[float, float] | None,
+        goal: tuple[float, float],
+    ) -> list[tuple[float, float]] | None:
+        """Walkable offset waypoints around a blocked heading, then on to goal."""
+        heading_src = toward or goal
+        dx, dy = heading_src[0] - here[0], heading_src[1] - here[1]
+        dist = math.hypot(dx, dy)
+        if dist < 1e-6:
+            return None
+        ux, uy = dx / dist, dy / dist
+        px, py = -uy, ux
+        map_id = int(self.position.map_id) if self.position is not None else 0
+        nav = None
+        try:
+            from tabbybot.navigation import navigator_for
+            nav = navigator_for(map_id) if has_navigation(map_id) else None
+        except Exception:
+            nav = None
+        grid = learned_grid(map_id)
+        from tabbybot.learned_nav import cell_of
+        radii = (128.0, 192.0, 256.0, 384.0, 512.0)
+        cands: list[tuple[float, float]] = []
+        for radius in radii:
+            for sign in (1.0, -1.0):
+                cands.append((here[0] + px * sign * radius, here[1] + py * sign * radius))
+            for sign in (1.0, -1.0):
+                cands.append((
+                    here[0] - ux * radius * 0.5 + px * sign * radius,
+                    here[1] - uy * radius * 0.5 + py * sign * radius,
+                ))
+        start_idx = int(self._detour_index or 0)
+        if start_idx and cands:
+            k = start_idx % len(cands)
+            cands = cands[k:] + cands[:k]
+        self._detour_index = start_idx + 1
+
+        def snap(pt: tuple[float, float]) -> tuple[float, float] | None:
+            if cell_of(*pt) in grid.blocked:
+                return None
+            if nav is None:
+                return pt
+            if nav.walkable(*pt):
+                return pt
+            found = nav.nearest_walkable(pt, 64.0)
+            if found is None or cell_of(*found) in grid.blocked:
+                return None
+            return found
+
+        chosen = None
+        chosen_clear = False
+        for raw in cands:
+            pt = snap(raw)
+            if pt is None or math.dist(here, pt) < 24.0:
+                continue
+            if self._same_heading(here, pt, toward, cosine=0.7):
+                continue
+            clear = nav is None or nav.line_clear(here, pt)
+            if chosen is None or (clear and not chosen_clear):
+                chosen = pt
+                chosen_clear = clear
+            if clear:
+                break
+        if chosen is None:
+            return None
+        if has_navigation(map_id):
+            rest = find_map_path(map_id, chosen, goal) or [goal]
+        else:
+            rest = learned_grid(map_id).find_path(chosen, goal) or [goal]
+        out = [chosen]
+        for point in rest:
+            if math.dist(point, chosen) > 8.0 and math.dist(point, here) > 8.0:
+                out.append(point)
+        return out or None
+
+    def _reroute_travel(self, now: float) -> bool:
+        """Re-plan the walk to the portal after a blocked step, including official-nav maps."""
+        if self.position is None or not self.pending_portal:
+            return False
+        here = (float(self.position.x), float(self.position.y))
+        goal = self.pending_portal
+        toward = self._last_step_to or goal
+        if has_navigation(self.position.map_id):
+            better = find_map_path(self.position.map_id, here, goal)
+        else:
+            better = self._learned_route(goal)
+        if better and not self._same_heading(here, better[0], toward):
+            self.travel_route = list(better)
+            self.status = f"前方有障礙，改沿 {len(self.travel_route)} 段路線繞行"
+            log.info("%s", self.status)
+            return True
+        detour = self._pick_offset_detour(here, toward, goal)
+        if detour:
+            self.travel_route = detour
+            self.status = "前方有障礙，改走繞路點再前往入口"
+            log.info("%s", self.status)
+            return True
+        return False
+
+    def _maybe_travel_stuck_relogin(self, now: float) -> bool:
+        """If we have been glued to the same spot for 3 minutes, queue a relogin."""
+        if self.position is None or self._travel_stuck_anchor is None or not self._travel_stuck_since:
+            return False
+        here = (float(self.position.x), float(self.position.y))
+        if math.dist(here, self._travel_stuck_anchor) > TRAVEL_STUCK_RADIUS:
+            self._travel_stuck_anchor = None
+            self._travel_stuck_since = 0.0
+            self._detour_index = 0
+            return False
+        if now - self._travel_stuck_since < TRAVEL_DISTANCE_RELOGIN_SEC:
+            return False
+        self.queue_stuck_relogin("前往或移動時位置 3 分鐘沒變", now)
+        return True
+
     def begin_travel_to(self, target_map: int, now: float | None = None, *, quest_id: int = 0) -> None:
         """Start walking to the next portal on the route toward target_map."""
         if self.position is None:
             return
-        if self.travel_phase is not None and self.travel_final_target == target_map:
+        if (self.travel_phase is not None and self.travel_final_target == target_map
+                and getattr(self, "_travel_plan_map", None) in (None, self.position.map_id)):
             return
         if self.travel_phase is not None:
             self._clear_travel()
@@ -1667,6 +2350,7 @@ class HuntController:
         self.stop_routes()
         self.pending_travel = next_hop
         self.pending_portal = portal
+        self._travel_plan_map = self.position.map_id
         self.travel_final_target = target_map
         self.travel_quest_id = int(quest_id or 0)
         self.travel_attempt += 1
@@ -1682,13 +2366,29 @@ class HuntController:
             log.info("%s", self.status)
             return
         start = (float(self.position.x), float(self.position.y))
-        if math.dist(start, portal) <= PORTAL_ARRIVE_DISTANCE:
+        force_rewalk = self._travel_force_rewalk
+        self._travel_force_rewalk = False
+        if not force_rewalk and math.dist(start, portal) <= PORTAL_ARRIVE_DISTANCE:
             self.travel_route = []
             self.travel_phase = "sync"
             self.travel_sync_at = now
             self.status = f"已在 {hop_name} 入口，補發位置同步並等待確認…"
             log.info("已在入口 (%.0f, %.0f)，先同步位置再請求進入 %s。", portal[0], portal[1], hop_name)
             return
+        if force_rewalk and math.dist(start, portal) <= 80.0:
+            via = self._portal_rewalk_offset(start, portal)
+            if via is not None:
+                self._travel_stuck_anchor = None
+                self._nav_replan = False
+                self.travel_route = [via, portal]
+                self.travel_phase = "walk"
+                self.status = (
+                    f"伺服器回報還沒到入口，先移開再走回 {hop_name} "
+                    f"({portal[0]:.0f}, {portal[1]:.0f})"
+                )
+                self.activity = "前往地圖入口"
+                log.info("%s", self.status)
+                return
         if has_navigation(self.position.map_id):
             path = find_map_path(self.position.map_id, start, portal)
             if not path:
@@ -1750,6 +2450,13 @@ class HuntController:
             )
         if self.travel_phase != "walk":
             return None
+        plan_map = getattr(self, "_travel_plan_map", None)
+        if plan_map is not None and plan_map != self.position.map_id:
+            # Relogin/respawn put us on another map: the planned portal belongs to the old map.
+            log.info("切圖路線是在地圖 %s 規劃的，現在在地圖 %s，丟棄舊路線重新規劃。", plan_map, self.position.map_id)
+            self._clear_travel()
+            self.travel_retry_after = 0.0
+            return None
         self.travel_last_at = now
         while self.travel_route and math.dist(
             (float(self.position.x), float(self.position.y)), self.travel_route[0]
@@ -1769,17 +2476,18 @@ class HuntController:
             )
             self.note_sync_sent(packet, now)
             return packet
-        if self._nav_replan and self.pending_portal and not has_navigation(self.position.map_id):
+        if self._nav_replan and self.pending_portal:
             self._nav_replan = False
-            better = self._learned_route(self.pending_portal)
-            if better:
-                self.travel_route = better
-            else:
+            if not self._reroute_travel(now):
                 self.abandon_travel(now, "已知的障礙把路堵死了")
                 return None
+        if self._maybe_travel_stuck_relogin(now):
+            return None
         if (self._travel_stuck_anchor is not None
                 and math.dist((self.position.x, self.position.y), self._travel_stuck_anchor) > TRAVEL_STUCK_RADIUS):
             self._travel_stuck_anchor = None  # made real progress
+            self._travel_stuck_since = 0.0
+            self._detour_index = 0
         target = self.travel_route[0]
         point = self._capped_step(target, now)
         if point is None:
@@ -1849,14 +2557,20 @@ class HuntController:
         if not route:
             return route, None
         self._last_move_goal = route[-1]
-        if self._nav_replan and not has_navigation(self.position.map_id):
+        if self._nav_replan:
             self._nav_replan = False
-            better = self._learned_route(route[-1])
-            if better:
-                route = better
-        elif self._nav_replan:
-            self._nav_replan = False
-            if self.retreat_blocked(time.monotonic()):
+            here = (float(self.position.x), float(self.position.y))
+            detour = None
+            if not has_navigation(self.position.map_id):
+                detour = self._learned_route(route[-1])
+                if detour and self._same_heading(here, detour[0], self._last_step_to):
+                    detour = None
+            if detour is None:
+                detour = self._pick_offset_detour(here, self._last_step_to, route[-1])
+            if detour:
+                route = detour
+                self.status = "前方有障礙，改走繞路點"
+            elif self.retreat_blocked(time.monotonic()):
                 # Official nav data says walkable but the server keeps refusing: give up this route.
                 if self.chase_target:
                     self.tickets.lock_invalid(self.chase_target, duration=30.0)
@@ -1922,9 +2636,12 @@ class HuntController:
         contested = getattr(self, "_contested_until", {})
         held = getattr(self, "_mem_goal", None)  # 選定的目的地走到為止（最多 120 秒），不要一直換
         if held and held[0] == map_id and now < held[2] and math.dist(here, held[1]) > WAYPOINT_ARRIVE_PATROL * 2:
-            path = find_map_path(map_id, here, held[1]) if has_navigation(map_id) else [held[1]]
-            if path:
-                return list(path)
+            if self._listed_near_point(held[1][0], held[1][1], self.AVOID_PLAYER_SITE_RADIUS):
+                self._mem_goal = None
+            else:
+                path = find_map_path(map_id, here, held[1]) if has_navigation(map_id) else [held[1]]
+                if path:
+                    return list(path)
         self._mem_goal = None
         rows = []
         for row in self.site_memory.sites(map_id):
@@ -1937,6 +2654,8 @@ class HuntController:
                 continue
             if math.dist(here, pt) <= WAYPOINT_ARRIVE_PATROL * 2:
                 continue
+            if self._listed_near_point(pt[0], pt[1], self.AVOID_PLAYER_SITE_RADIUS):
+                continue  # 過濾名單玩家在那個記錄堆附近，不去
             if any(math.dist(pt, (s.x, s.y)) < 400
                    and now < max(self._site_lock.get(s.id, 0.0), contested.get(s.id, 0.0))
                    for s in self.clusters.sites):
@@ -2187,8 +2906,22 @@ class HuntController:
 
     def _auto_quest_missing_reason(self) -> str:
         if getattr(self, "fast_quest", False):
-            return "目前沒有可接的低於 50 隻或打 100 隻怪任務"
-        return "目前沒有可接的打 100 隻怪任務"
+            return "目前沒有可接的打怪任務（快速解任務會優先接擊殺數較低的）"
+        return "目前沒有可接的打怪任務"
+
+    def note_no_auto_quest(self, reason: str | None = None) -> None:
+        """Board has no acceptable monster quest; wait for a refresh. Do not relogin."""
+        self.quest_relogin_requested = False
+        if self.defer_quests_for_stamina():
+            self.note_stamina_priority()
+            return
+        if self.quota_reached():
+            return
+        text = reason or self._auto_quest_missing_reason()
+        self.quest_status = (
+            f"{format_quest_quota(self.quest_completed, self.quest_limit)}。"
+            f"{text}，等待清單更新（不再重登刷新）。"
+        )
 
     def note_stamina_priority(self) -> None:
         """Keep the console on the farm-first rule while stamina remains."""
@@ -2230,35 +2963,8 @@ class HuntController:
         return quest_quota_reached(self.quest_completed, self.quest_limit)
 
     def queue_quest_relogin(self, reason: str, now: float | None = None) -> None:
-        """Ask the hunt loop to relogin so the daily quest offer can refresh. Never cancels."""
-        if self.defer_quests_for_stamina():
-            self.quest_relogin_requested = False
-            self.note_stamina_priority()
-            return
-        if self.quota_reached():
-            self.quest_accept_blocked_date = date.today()
-            self.quest_status = (
-                f"{format_quest_quota(self.quest_completed, self.quest_limit)}。"
-                "已達每日上限，停止刷新，改回掛機。"
-            )
-            return
-        now = time.monotonic() if now is None else now
-        anchors = [stamp for stamp in (self._quest_relogin_at, self._last_relogin_started_at, self._world_ready_at) if stamp]
-        elapsed = now - max(anchors) if anchors else QUEST_RELOGIN_MIN_SEC
-        wait = QUEST_RELOGIN_MIN_SEC - elapsed
-        if wait > 0:
-            self.quest_status = (
-                f"{format_quest_quota(self.quest_completed, self.quest_limit)}。"
-                f"{reason}，{int(wait) + 1} 秒後再重登刷新（不取消、不耗次數）。"
-            )
-            return
-        self.quest_relogin_requested = True
-        self._quest_relogin_at = now
-        self.quest_status = (
-            f"{format_quest_quota(self.quest_completed, self.quest_limit)}。"
-            f"{reason}，正在重新登入以刷新任務列表（不取消、不耗次數）。"
-        )
-        log.info("%s", self.quest_status)
+        """Deprecated: relogin no longer refreshes the quest board. Keep as a no-op status note."""
+        self.note_no_auto_quest(reason)
 
 
     def record_monster_levels(self) -> None:
@@ -2529,8 +3235,11 @@ class HuntController:
             )
             self.refresh_quest_map_target()
             return
-        if result.get("need_relogin"):
-            self.queue_quest_relogin(self._auto_quest_missing_reason())
+        if result.get("cancelled"):
+            titles = "、".join(str(item) for item in result["cancelled"])
+            log.info("已自動取消任務：%s", titles)
+        if result.get("no_offer") or result.get("need_relogin"):
+            self.note_no_auto_quest()
             return
         if result.get("already_active"):
             self.refresh_quest_map_target()
@@ -2598,11 +3307,10 @@ class HuntController:
             return
         if self._stamina_mode != "quest":
             self._stamina_mode = "quest"
-            kind = "低於 50 隻或打 100 隻怪" if self.fast_quest else "打 100 隻怪"
             if self.stamina_available():
-                log.info("任務優先已開啟，先解%s任務。", kind)
+                log.info("任務優先已開啟，先解打怪任務。")
             else:
-                log.info("耐力已用完，開始解%s任務。", kind)
+                log.info("耐力已用完，開始解打怪任務。")
         if not self.auto_quest or not self.world_ready or not self._claim_token:
             return
         today = date.today()
@@ -2610,27 +3318,21 @@ class HuntController:
             self.quest_accept_blocked_date = None
         if self.quest_accept_blocked_date == today or self.quota_reached():
             return
-        # Delivery prompts are no longer part of auto-quest; never let them block a 100-kill run.
+        # Delivery prompts must not block auto-quest; hand-in / PvP quests are cancelled separately.
         if self.pending_delivery:
             self.pending_delivery = None
         if has_active_auto_kill_quest(self.quests):
             return
-        if self.quest_relogin_requested:
-            return
+        self.quest_relogin_requested = False
         if self.quest_accept_inflight or now - self.quest_accept_checked_at < QUEST_ACCEPT_INTERVAL_SEC:
             return
-        # If we already know the current offer is not an auto-handled kill quest, queue a relogin
-        # without another API call when the minimum interval has not elapsed.
-        if self.quests and pick_next_auto_kill_quest(self.quests, fast=bool(self.fast_quest)) is None and not has_active_auto_kill_quest(self.quests):
-            if self._quest_relogin_at and now - self._quest_relogin_at < QUEST_RELOGIN_MIN_SEC:
-                self.queue_quest_relogin(self._auto_quest_missing_reason(), now)
-                return
         self.quest_accept_inflight = True
         self.quest_accept_checked_at = now
         token = self._claim_token
         config = self.config
         current_map = self.position.map_id if self.position else None
         fast_mode = bool(self.fast_quest)
+        do_cancel = bool(getattr(self, "auto_cancel", True))
 
         def worker() -> None:
             result: dict[str, Any] = {}
@@ -2639,6 +3341,60 @@ class HuntController:
                 quests = board.get("quests") or []
                 result["quests"] = quests
                 result["quota"] = board.get("quota")
+                if do_cancel:
+                    cancelled: list[str] = []
+
+                    def _refresh_board() -> list[dict[str, Any]]:
+                        fresh = fetch_quest_board(config, token)
+                        rows = fresh.get("quests") or []
+                        result["quests"] = rows
+                        if fresh.get("quota"):
+                            result["quota"] = fresh.get("quota")
+                        return rows
+
+                    def _official_cancel(quest: dict[str, Any], *, accept_first: bool = False) -> bool:
+                        ident = quest_id(quest)
+                        if ident is None:
+                            return False
+                        try:
+                            if accept_first and not quest.get("accepted"):
+                                accept_quest(config, token, ident)
+                                log.info(
+                                    "為取消而先接取任務：%s（%s）",
+                                    quest_title(quest),
+                                    objective_type(quest) or "未知類型",
+                                )
+                            cancel_quest(config, token, ident)
+                            self.auto_cancelled_ids.add(ident)
+                            cancelled.append(quest_title(quest))
+                            log.info(
+                                "已自動取消任務：%s（%s）",
+                                quest_title(quest),
+                                objective_type(quest) or "未知類型",
+                            )
+                            return True
+                        except QuestLimitReached:
+                            raise
+                        except QuestError as exc:
+                            log.info("自動取消任務失敗：%s：%s", quest_title(quest), exc)
+                            return False
+
+                    # Official cancel only takes effect on accepted quests.
+                    # Offered (not yet accepted) equipment / PvP quests must be accepted first.
+                    for quest in quests:
+                        if is_accepted_auto_cancel_quest(quest):
+                            _official_cancel(quest)
+                    if cancelled:
+                        quests = _refresh_board()
+                    leftover = [quest for quest in quests if should_auto_cancel_quest(quest)]
+                    for quest in leftover:
+                        if is_accepted_auto_cancel_quest(quest):
+                            _official_cancel(quest)
+                        elif is_available(quest):
+                            _official_cancel(quest, accept_first=True)
+                    if cancelled:
+                        result["cancelled"] = cancelled
+                        quests = _refresh_board()
                 if has_active_auto_kill_quest(quests):
                     result["already_active"] = True
                 else:
@@ -2664,7 +3420,7 @@ class HuntController:
                     ):
                         result["limit"] = "今日任務已達上限"
                     else:
-                        result["need_relogin"] = True
+                        result["no_offer"] = True
             except QuestLimitReached as exc:
                 result["limit"] = str(exc)
             except (QuestError, Exception) as exc:
@@ -2679,6 +3435,8 @@ class HuntController:
             self.quest_priority = bool(options["quest_priority"])
         if "fast_quest" in options:
             self.fast_quest = bool(options["fast_quest"])
+        if "auto_cancel" in options:
+            self.auto_cancel = bool(options["auto_cancel"])
         if "auto_quest" in options:
             self.auto_quest = bool(options["auto_quest"])
         if "task_limited" in options:
@@ -2693,7 +3451,7 @@ class HuntController:
             self.quest_reroll = bool(options["quest_reroll"])
         if "skip_vendetta" in options:
             self.skip_vendetta = bool(options["skip_vendetta"])
-        # 自動任務只接打 100 隻：不用取消、重骰或跳過（會耗每日次數）。
+        # 重骰／跳過開關已停用。交裝備與殺人任務由 auto_cancel（預設開啟）走官方取消接口。
         self.quest_reroll = False
         self.auto_replace = False
         self.skip_vendetta = False
@@ -2710,7 +3468,7 @@ class HuntController:
             except (TypeError, ValueError):
                 level = DEFAULT_FARM_LEVEL
             self.farm_target_level = max(1, min(9999, level))
-        # 自動接 100 隻任務時一律前往任務地圖；關掉自動任務後不再繞去舊任務圖。
+        # 自動接打怪任務時一律前往任務地圖；關掉自動任務後不再繞去舊任務圖。
         if self.auto_quest or self.daily_mode:
             self.quest_map_auto = True
         self.quest_first = bool(self.auto_quest or self.quest_map_auto or self.daily_mode)
@@ -2721,6 +3479,8 @@ class HuntController:
     def next_combat_action(self, now: float) -> tuple[str, Any]:
         if not self.world_ready or self.position is None or self.is_dead:
             return ("idle", None)
+        if self._maybe_travel_stuck_relogin(now):
+            return ("wait", None)
         self._note_official_result()
         self.apply_quest_results()
         self.maybe_refresh_quests(now)
@@ -2754,6 +3514,9 @@ class HuntController:
                 return ("wait", None)
             kind = "travel" if packet.get("action") == "travel" else "portal"
             return (kind, packet)
+        evade = self._evade_action(now)
+        if evade is not None:
+            return evade
         target_map, travel_quest_id = self.desired_map()
         if target_map is not None and self.position.map_id != target_map:
             if self.movement_paused:
@@ -2779,7 +3542,15 @@ class HuntController:
             target = self.farm_map()
             if self.position.map_id == target and not self.pending_delivery:
                 self.activity = farm_status_text(target, self.farm_target_level)
-        if self.quest_map_auto and has_active_monster_quest(self.quests) and not self.quest_map_target:
+        if (
+            self.quest_map_auto
+            and has_active_monster_quest(self.quests)
+            and not self.quest_map_target
+            and not self.should_auto_farm()
+            and not self.defer_quests_for_stamina()
+        ):
+            # Only idle when a special-entry kill quest is active and we are not farming.
+            # quest_map_target is also cleared while deferring quests for stamina (先練功).
             self.status = "進行中的任務需要特殊道具入圖，已略過自動進圖。"
             self.activity = self.status
             return ("idle", None)
@@ -2999,6 +3770,168 @@ class HuntController:
                 continue
         return "monster"
 
+    BIG_HIT_MIN = 60  # 一次快照掉血 >= 60；怪物單下最多約 37，這種傷害不是怪打的
+    EVADE_PLAYER_RADIUS = 1000.0
+    BOUNCE_COOLDOWN_SEC = 8.0     # 兩次彈跳之間至少隔幾秒
+    BOUNCE_CAP = 6                # BOUNCE_WINDOW_SEC 內最多彈幾次
+    BOUNCE_WINDOW_SEC = 180.0
+    BOUNCE_CAP_PAUSE_SEC = 60.0   # 到上限後暫停彈跳
+    BOUNCE_LEAVE_TIMEOUT_SEC = 45.0
+    AVOID_RADIUS = 450.0          # 回來後避開攻擊者最後位置周圍
+    AVOID_SEC = 120.0
+    _INV_KEY_RE = re.compile(r"invinc|invuln|protect|shield|immune|godmode|spawn|safe|untouch|grace", re.I)
+
+    def _nearby_players_brief(self, radius: float = 1000.0) -> list[dict[str, Any]]:
+        if self.position is None:
+            return []
+        rows = []
+        me = (self.position.x, self.position.y)
+        for peer in self.peers.on_map(self.position.map_id):
+            if peer.get("kind") != "player":
+                continue
+            if self.player_id is not None and str(peer.get("id")) == str(self.player_id):
+                continue
+            try:
+                px, py = float(peer["x"]), float(peer["y"])
+                d = math.dist(me, (px, py))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if d <= radius:
+                rows.append({"name": peer.get("name") or "玩家", "id": peer.get("id"), "dist": int(d),
+                             "x": int(px), "y": int(py)})
+        rows.sort(key=lambda r: r["dist"])
+        return rows[:8]
+
+    def _nearest_exit(self) -> int | None:
+        """Destination map of the closest portal on the current map (special-entry maps excluded)."""
+        if self.position is None:
+            return None
+        here = (float(self.position.x), float(self.position.y))
+        best = None
+        for (src, dest), (px, py) in PORTAL_CENTERS.items():
+            if src != self.position.map_id or dest in SPECIAL_ENTRY_MAPS:
+                continue
+            d = math.dist(here, (px, py))
+            if best is None or d < best[0]:
+                best = (d, dest)
+        return best[1] if best else None
+
+    def _note_big_hit(self, now: float, lost: int) -> None:
+        if lost < self.BIG_HIT_MIN or self.position is None:
+            return
+        players = self._nearby_players_brief(self.EVADE_PLAYER_RADIUS)
+        mons = 0
+        me = (self.position.x, self.position.y)
+        for _eid, mon in self.monsters.living_on_map(self.position.map_id):
+            try:
+                if math.dist(me, (float(mon["x"]), float(mon["y"]))) <= 200.0:
+                    mons += 1
+            except (KeyError, TypeError, ValueError):
+                continue
+        self._big_hit_events = [e for e in self._big_hit_events if now - e[0] < 30.0] + [(now, int(lost), players)]
+        debug_log.debug("大額受傷 -%s HP；200 單位內怪 %d 隻；%s 單位內玩家：%s",
+                        lost, mons, int(self.EVADE_PLAYER_RADIUS), players)
+        if not players:
+            return
+        if self.last_damage_source != "player":
+            self.last_damage_source = "player"
+        self._trigger_bounce(now, f"大額受傷 -{lost}", players)
+
+    def _trigger_bounce(self, now: float, reason: str, players: list[dict[str, Any]] | None = None) -> None:
+        """被玩家打：跑去最近的傳送點切圖（新地圖有無敵時間），一到就切回來。"""
+        if self.position is None or self.is_dead:
+            return
+        if getattr(self, "_bounce", None) is not None or now < self._bounce_block_until:
+            return
+        self._bounce_times = [t for t in self._bounce_times if now - t < self.BOUNCE_WINDOW_SEC]
+        if len(self._bounce_times) >= self.BOUNCE_CAP:
+            self._bounce_block_until = now + self.BOUNCE_CAP_PAUSE_SEC
+            log.info("%d 秒內已彈跳 %d 次，暫停 %d 秒避免被伺服器拒絕", int(self.BOUNCE_WINDOW_SEC),
+                     len(self._bounce_times), int(self.BOUNCE_CAP_PAUSE_SEC))
+            return
+        dest = self._nearest_exit()
+        if dest is None:
+            return
+        if players is None:
+            players = self._nearby_players_brief(self.EVADE_PLAYER_RADIUS)
+        attacker = players[0] if players else None
+        self._bounce = {
+            "from": self.position.map_id, "dest": dest, "t": now, "reason": reason,
+            "players": players, "attacker_pos": (attacker["x"], attacker["y"]) if attacker else None,
+        }
+        names = "、".join(f"{p['name']}({p['dist']})" for p in players[:4]) or "未知"
+        log.info("被玩家打（%s，附近：%s），跑去最近的傳送點 → %s，切圖吃無敵時間",
+                 reason, names, MAP_NAMES.get(dest, dest))
+        debug_log.debug("彈跳開始 from=%s dest=%s attacker=%s", self.position.map_id, dest, attacker)
+        self.combat_event("被打，跑傳送點切圖", None)
+        self._attack_gen += 1
+        self.attack_target = None
+        self.chase_target = None
+        self.chase_route = []
+        self._kite_route = []
+        self.resting = False
+
+    def _evade_action(self, now: float) -> tuple[str, Any] | None:
+        b = getattr(self, "_bounce", None)
+        if b is None or self.position is None:
+            return None
+        if self.position.map_id != b["from"]:
+            self._finish_bounce(now)
+            return None
+        if now - b["t"] > self.BOUNCE_LEAVE_TIMEOUT_SEC:
+            log.info("彈跳：%d 秒內沒能離開地圖，取消", int(self.BOUNCE_LEAVE_TIMEOUT_SEC))
+            self._bounce = None
+            self._bounce_block_until = now + 10.0
+            return None
+        if self.movement_paused:
+            return None
+        self.begin_travel_to(int(b["dest"]), now)
+        packet = self.advance_travel(now) if self.travel_phase is not None else None
+        if packet is None:
+            return ("wait", None)
+        self.activity = "跑去傳送點"
+        return ("travel" if packet.get("action") == "travel" else "portal", packet)
+
+    def _finish_bounce(self, now: float) -> None:
+        """Map change confirmed: remember the attacker's spot and let normal logic walk straight back."""
+        b = getattr(self, "_bounce", None)
+        if b is None:
+            return
+        self._bounce = None
+        self._bounce_times.append(now)
+        self._bounce_block_until = now + self.BOUNCE_COOLDOWN_SEC
+        if b.get("attacker_pos"):
+            self._avoid = (b["from"], float(b["attacker_pos"][0]), float(b["attacker_pos"][1]), now + self.AVOID_SEC)
+        self._inv_probe = {"t0": now, "map": self.position.map_id if self.position else None,
+                           "seen": {}, "logged_keys": False, "ended": False}
+        log.info("切圖成功（%.1f 秒），馬上切回練功地圖；第 %d 次彈跳", now - b["t"], len(self._bounce_times))
+
+    def _bounce_probe(self, now: float) -> None:
+        """Look for an invincibility flag in snapshots right after a bounce and log its real duration."""
+        pr = getattr(self, "_inv_probe", None)
+        if not pr or pr.get("ended"):
+            return
+        age = now - pr["t0"]
+        if age > 20.0:
+            pr["ended"] = True
+            if not pr["seen"]:
+                debug_log.debug("無敵探測：20 秒內快照沒有任何疑似無敵的欄位")
+            return
+        st = self.self_state if isinstance(self.self_state, dict) else {}
+        if not pr["logged_keys"]:
+            pr["logged_keys"] = True
+            debug_log.debug("無敵探測：切圖後 self 欄位 = %s", sorted(st.keys()))
+        for key, value in st.items():
+            if not self._INV_KEY_RE.search(str(key)):
+                continue
+            prev = pr["seen"].get(key, "__none__")
+            if prev != value:
+                pr["seen"][key] = value
+                debug_log.debug("無敵探測 +%.2fs：%s = %r", age, key, value)
+                log.info("無敵欄位 %s=%r（切圖後 %.2f 秒）", key, value, age)
+                if prev is True and value in (False, 0, None):
+                    log.info("實測無敵時間約 %.2f 秒（%s 變為 %r）", age, key, value)
+
     def _track_damage(self, now: float) -> None:
         try:
             hp = int(self.self_state.get("health"))
@@ -3017,6 +3950,7 @@ class HuntController:
                     self.observe_monster_attack_range(mon, d)
             self.hits_taken += 1
             self._dmg_taken_events.append((now, float(lost)))
+            self._note_big_hit(now, lost)
             self._trim_rate(self._dmg_taken_events, now)
         elif self._last_hp is not None and hp > self._last_hp and not self.is_dead:
             if now - (self.last_damage_at or 0.0) > 1.5:
@@ -3790,7 +4724,8 @@ class HuntController:
                 return True
         return False
 
-    def _radial_retreat_goal(self, threat: tuple[float, float], distance: float, near_center: tuple[float, float] | None = None) -> tuple[float, float] | None:
+    def _radial_retreat_goal(self, threat: tuple[float, float], distance: float, near_center: tuple[float, float] | None = None,
+                             extra_threats: list[tuple[float, float]] | None = None) -> tuple[float, float] | None:
         if self.position is None:
             return None
         hold_dist = KITE_SHOOT_MIN if near_center else self._kite_hold_dist()
@@ -3817,6 +4752,10 @@ class HuntController:
                 if not self._point_walkable(goal):
                     continue
                 gap = math.dist(goal, threat)
+                if extra_threats:
+                    # Several mobs on us: flee from ALL of them (nearest-only flipped the goal every tick
+                    # and left the character sandwiched between two pandas).
+                    gap = min(gap, min(math.dist(goal, t) for t in extra_threats))
                 step = math.dist(me, goal)
                 hold = 1 if gap >= hold_dist else 0
                 band = 1 if gap >= KITE_SHOOT_MIN else 0
@@ -4320,6 +5259,12 @@ class HuntController:
             return False
         contested = getattr(self, "_contested_until", {})
         mon0 = self.monsters.monsters.get(encounter_id) or {}
+        if contested and self._avoid_keys:
+            now0 = time.monotonic()
+            for site in getattr(self.clusters, "sites", ()):
+                if now0 < contested.get(site.id, 0.0) and encounter_id in getattr(site, "alive", ()):
+                    if self._site_avoided(site):
+                        return True  # 過濾名單在的堆：連精英也不搶
         if self.is_elite(mon0):
             return False  # 精英一律打
         if contested:
@@ -4371,22 +5316,44 @@ class HuntController:
         return count >= 3
 
     def pick_cluster(self, allowed: dict[str, tuple], now: float) -> Any:
-        """Look at the 5 nearest 怪堆; prefer one nobody else is fighting, else join a busy one."""
+        """Look at the 5 nearest 怪堆; prefer one nobody else is fighting, else join a busy one.
+        過濾名單玩家所在的堆一律不選，改看更遠的空堆；更遠也沒有就放棄，不跟他們擠。"""
         rows = []
         for site in self.clusters.sites:
             if now < self._site_lock.get(site.id, 0.0):
+                continue
+            if self._site_avoided(site):
                 continue
             targets = self._site_targets(site, allowed)
             if not targets:
                 continue
             dist = math.hypot(site.x - self.position.x, site.y - self.position.y)
-            rows.append((dist, site, targets))
+            rows.append((dist, site, targets, self._site_contested(site)))
         rows.sort(key=lambda r: r[0])
+
+        def _score(dist: float, site: Any, targets: list) -> float:
+            return len(targets) * 400.0 - dist + (300.0 if site.id == self.cluster_site_id else 0.0)
+
         best = None
-        for dist, site, targets in rows[:5]:
-            score = len(targets) * 400.0 - dist + (300.0 if site.id == self.cluster_site_id else 0.0)
-            if self._site_contested(site):
-                score -= 100000.0  # only if all 5 are taken
+        near = rows[:5]
+        for dist, site, targets, contested in near:
+            if contested:
+                continue
+            score = _score(dist, site, targets)
+            if best is None or score > best[0]:
+                best = (score, site)
+        if best:
+            return best[1]
+        for dist, site, targets, contested in rows[5:]:
+            if contested:
+                continue
+            score = _score(dist, site, targets)
+            if best is None or score > best[0]:
+                best = (score, site)
+        if best:
+            return best[1]
+        for dist, site, targets, contested in near:
+            score = _score(dist, site, targets) - (100000.0 if contested else 0.0)
             if best is None or score > best[0]:
                 best = (score, site)
         return best[1] if best else None
@@ -4542,25 +5509,32 @@ class HuntController:
             self.cluster_site_id = site.id if site is not None else None
         if site is not None and now - getattr(self, "_contest_check_at", 0.0) >= 3.0:
             self._contest_check_at = now
-            if self._site_contested(site):
+            listed = self._site_avoided(site)
+            contested = self._site_contested(site)
+            if listed or contested:
                 alt = self.pick_cluster(allowed, now)
                 if not hasattr(self, "_contested_until"):
                     self._contested_until = {}
                 self._contested_until[site.id] = now + 90.0
-                if alt is not None and alt.id != site.id and not self._site_contested(alt):
-                    log.info("這堆有其他玩家在打，換到沒人打的怪堆")
+                alt_ok = (alt is not None and alt.id != site.id
+                          and not self._site_contested(alt) and not self._site_avoided(alt))
+                if alt_ok:
+                    log.info("這堆有過濾名單玩家在，換到沒人打的怪堆" if listed
+                             else "這堆有其他玩家在打，換到沒人打的怪堆")
                     site = alt
                     self.cluster_site_id = alt.id
+                    self.cluster_note = "避開過濾名單，換到另一堆" if listed else "這堆有其他玩家在打，換堆"
                     if self.attack_target and self.attack_target not in getattr(alt, "alive", ()):
                         self.attack_target = None
-                elif not (self.attack_target and self.attack_target in getattr(site, "alive", ())
-                          and self.attack_target in self._own_hit_ids):
-                    # No free pile known yet: leave this one for 90 s and go find another.
+                elif listed or not (self.attack_target and self.attack_target in getattr(site, "alive", ())
+                                    and self.attack_target in self._own_hit_ids):
+                    # 過濾名單：即使正在打也離開。一般搶堆：沒有空堆就先走 90 秒。
                     self._site_lock[site.id] = now + 90.0
                     self.cluster_site_id = None
                     self.attack_target = None
                     self.chase_target = None
-                    log.info("這堆有人在打、附近還沒找到空的怪堆，先離開去找")
+                    self.cluster_note = "避開過濾名單玩家，先離開去找其他怪堆" if listed else "這堆有人在打、附近還沒找到空的怪堆，先離開去找"
+                    log.info("%s", self.cluster_note)
                     return None
         if site is None:
             self.cluster_note = "附近沒有符合等級的怪堆"
@@ -4619,6 +5593,7 @@ class HuntController:
         # Nearest threat = any living monster of this cluster (they may all aggro).
         threat, threat_dist = None, float("inf")
         recently_hit = now - self.last_damage_at < 3.0 and self.last_damage_source == "monster"
+        threat_pts: list[tuple[float, float]] = []
         for eid in site.alive:
             mon = self.monsters.monsters.get(eid)
             if not isinstance(mon, dict) or mon.get("x") is None:
@@ -4627,6 +5602,8 @@ class HuntController:
             if eid not in self._own_hit_ids and not recently_hit:
                 continue
             d = math.hypot(float(mon["x"]) - me[0], float(mon["y"]) - me[1])
+            if d < 350.0:
+                threat_pts.append((float(mon["x"]), float(mon["y"])))
             if d < threat_dist:
                 threat, threat_dist = (float(mon["x"]), float(mon["y"])), d
         spacing_dist = threat_dist if threat is not None and threat_dist < distance else distance
@@ -4668,8 +5645,22 @@ class HuntController:
             threat_pt = threat or (float(monster["x"]), float(monster["y"]))
             # 普通怪：以怪堆中心為圓心側移繞圈，不直直後退；精英照舊拉開。
             orbit_c = None if self.is_elite(monster) else center
-            goal = self._radial_retreat_goal(threat_pt, spacing_dist, orbit_c)
+            # Commit to a retreat goal for ~0.8 s (no per-tick direction flipping) while it still opens the gap.
+            rg = getattr(self, "_retreat_goal_cache", None)
+            goal = None
+            if (rg is not None and now < rg[1] and math.dist(me, rg[0]) > 40.0
+                    and min([math.dist(rg[0], t) for t in (threat_pts or [threat_pt])]) > spacing_dist + 20.0):
+                goal = rg[0]
+            if goal is None:
+                goal = self._radial_retreat_goal(threat_pt, spacing_dist, orbit_c, extra_threats=threat_pts or None)
+                if goal is not None:
+                    self._retreat_goal_cache = (goal, now + 0.8)
             packet = self._move_to(goal, now, threat=threat_pt) if goal is not None else None
+            if packet is None:
+                self._retreat_goal_cache = None
+            debug_log.debug("RT me=(%.0f,%.0f) mob=(%.0f,%.0f) d=%.0f goal=%s ctr=(%.0f,%.0f) pkt=%s", me[0], me[1], threat_pt[0], threat_pt[1], spacing_dist,
+                            None if goal is None else (round(goal[0]), round(goal[1])), center[0], center[1],
+                            None if packet is None else (packet.get("x"), packet.get("y")))
             if packet is not None:
                 self.activity = "拉開距離"
                 self.status = f"拉開距離：最近的怪 {threat_dist:.0f} → {int(self._kite_hold_dist())}"
@@ -4759,6 +5750,7 @@ class HuntController:
         self._zero_streak.pop(encounter_id, None)
         self._server_hp.pop(encounter_id, None)
         dead = self.monsters.monsters.get(encounter_id) or {"name": engage.get("name"), "level": engage.get("level")}
+        self.note_kill(encounter_id, dead if isinstance(dead, dict) else None)
         self.combat_event("擊殺", dead if isinstance(dead, dict) else None)
         self.overlevel_targets.discard(encounter_id)
         exp = None
@@ -4846,6 +5838,12 @@ class HuntController:
         self.login_error = False
         self.last_snapshot_at = 0.0
         self.quest_relogin_requested = False
+        self.stuck_relogin_requested = False
+        self._reset_travel_distance_rejects()
+        self._clear_travel()
+        self.travel_retry_after = 0.0
+        self.travel_final_target = None
+        self._travel_plan_map = None
         self._last_relogin_started_at = time.monotonic()
         self.recover_from_stuck()
         self.status = "重新登入並回到原地圖"
@@ -5043,13 +6041,13 @@ async def run_hunt(
                             controller.efficiency.add_time(last_kind, now - last_kind_at)
                         last_kind, last_kind_at = kind, now
                         controller.efficiency.save(now)
+                        if controller.stuck_relogin_requested:
+                            log.warning("切圖或卡住重登已提出，重新登入。")
+                            relogin = True
+                            break
                         if controller.quest_relogin_requested:
-                            if controller.defer_quests_for_stamina():
-                                controller.quest_relogin_requested = False
-                            else:
-                                log.info("沒有可自動接取的打怪任務，重新登入以刷新任務列表。")
-                                relogin = True
-                                break
+                            # Relogin no longer refreshes the quest board.
+                            controller.quest_relogin_requested = False
                         verdict = watchdog.observe(controller, kind, now)
                         if verdict == "drop":
                             controller.drop_stale_target((watchdog.alert or {}).get("reason", ""))

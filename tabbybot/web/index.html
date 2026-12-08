@@ -23,7 +23,7 @@
     <nav class="tabs" role="tablist">
       <button type="button" class="tab is-on" data-tab="game" id="tab-game">遊戲控制台</button>
       <button type="button" class="tab" data-tab="character" id="tab-character">角色</button>
-      <button type="button" class="tab" data-tab="market" id="tab-market">商城與監控</button>
+      <button type="button" class="tab" data-tab="market" id="tab-market">商城與行情</button>
     </nav>
     <div class="top-actions">
       <div class="pill" id="pill">尚未解鎖</div>
@@ -101,6 +101,15 @@
           <p class="tiny">停止打怪不會登出：沒有在打架就原地站著；有目標會先打完再停。立刻停止則馬上站住。被打時會還擊，但不會跑去打新的怪。再按開始打怪會從原地繼續，不必重登。右上角「登出」會關閉遊戲連線，角色離線，再按開始打怪才會重新登入。</p>
         </article>
         <article class="card">
+          <h2>過濾名單</h2>
+          <p class="tiny">名單上的玩家在打、或靠近（約 250 距離）的那堆怪不會去搶。即使附近只剩那些堆，也會換更遠的空堆或先離開，不會跟他們擠。</p>
+          <label>玩家名稱或 ID（一行一個）
+            <textarea id="avoid-players" rows="5" placeholder="例如：我来也"></textarea>
+          </label>
+          <button type="button" class="secondary wide" id="btn-avoid-save">儲存名單</button>
+          <p class="tiny" id="avoid-status">尚未設定（空白＝不過濾）</p>
+        </article>
+        <article class="card">
           <h2>地圖與復活</h2>
           <div class="current-map" id="current-map">目前所在地圖　尚未連線</div>
           <div class="coords" id="coords">座標　—</div>
@@ -133,8 +142,9 @@
           </div>
           <p class="quest-status" id="quest-status">尚未讀取任務</p>
           <label class="check"><input type="checkbox" id="opt-quest-priority" /> 任務優先（先解任務，再回去練功）</label>
-          <label class="check"><input type="checkbox" id="opt-fast-quest" /> 快速解任務（優先接低於 50 隻的打怪任務，沒有再接 100 隻）</label>
-          <label class="check"><input type="checkbox" id="opt-auto-quest" checked /> 自動接取「打 100 隻怪」任務（沒有則重登刷新，不取消、不耗次數）</label>
+          <label class="check"><input type="checkbox" id="opt-fast-quest" /> 快速解任務（優先接擊殺數較低的打怪任務）</label>
+          <label class="check"><input type="checkbox" id="opt-auto-quest" checked /> 自動接取打怪任務（不管數量）</label>
+          <label class="check"><input type="checkbox" id="opt-auto-cancel" checked /> 自動取消交裝備／殺人任務</label>
           <label class="check"><input type="checkbox" id="opt-task-limited" checked /> 只打任務怪</label>
           <label class="check" hidden><input type="checkbox" id="opt-quest-map" checked /> 按任務地圖自動進圖</label>
           <label class="check" hidden><input type="checkbox" id="opt-auto-replace" /> 需要交道具或裝備的任務自動換掉</label>
@@ -151,7 +161,7 @@
             <button type="button" class="primary wide" id="btn-daily-start">開始每日任務</button>
             <button type="button" class="danger wide" id="btn-daily-stop">停止每日任務</button>
           </div>
-          <p class="tiny">預設先把耐力用完再解任務。勾選「任務優先」則即使還有耐力也會先解任務，完成後再回去練功。勾選「快速解任務」會優先接擊殺數低於 50 隻的打怪任務並直接去打完；沒有則改接「打 100 隻怪」，再沒有則重登刷新（不取消、不耗次數）。達每日上限後改回掛機指定地圖。上方狀態會顯示今日完成數／上限（若遊戲資料有提供）。廢棄遺跡、秘寶之地不會使用入場券。</p>
+          <p class="tiny">預設先把耐力用完再解任務。勾選「任務優先」則即使還有耐力也會先解任務，完成後再回去練功。勾選「快速解任務」會優先接擊殺數較低的打怪任務，沒有則改接其他打怪任務。交裝備與殺人（仇殺）任務預設會用官方取消接口取消；可取消勾選「自動取消交裝備／殺人任務」關閉。遊戲已修復重登刷新任務的漏洞，不再用重登刷任務。達每日上限後改回掛機指定地圖。上方狀態會顯示今日完成數／上限（若遊戲資料有提供）。廢棄遺跡、秘寶之地不會使用入場券。</p>
           <div class="table-wrap quest-table-wrap">
             <table id="quest-table">
               <thead>
@@ -214,6 +224,14 @@
           <p class="feed" id="combat-feed">等待開始打怪</p>
           <p class="tiny" id="session-stats">本次掛機：—</p>
           <p class="tiny" id="farm-info">—</p>
+          <div class="deaths" id="deaths-box">
+            <p class="tiny" id="deaths-count">死亡次數：0</p>
+            <ul class="death-list" id="deaths-list"></ul>
+          </div>
+          <div class="deaths" id="drops-box">
+            <p class="tiny" id="drops-count">掉落紀錄：0</p>
+            <ul class="death-list" id="drops-list"></ul>
+          </div>
           <div class="stats">
             <div><strong id="stat-kills">0</strong><span>擊敗</span></div>
             <div><strong id="stat-damage">0</strong><span>傷害</span></div>
@@ -284,6 +302,17 @@
     <section class="page" id="page-market">
       <aside class="col left">
         <article class="card">
+          <h2>拍賣行情</h2>
+          <label>搜尋名稱或代碼
+            <input type="text" id="quotes-query" placeholder="例如：劍、頭盔或 HELMET" />
+          </label>
+          <div class="btn-row">
+            <button type="button" class="primary wide" id="btn-quotes-refresh">重新讀取上架</button>
+          </div>
+          <p class="tiny" id="quotes-meta">開始打怪後會自動讀取。只看行情，不會買、賣或上架。</p>
+          <p class="tiny" id="quotes-limits"></p>
+        </article>
+        <article class="card">
           <h2>掃描條件</h2>
           <label>商品名稱（可留空）
             <input type="text" id="market-name" placeholder="例如：劍" />
@@ -299,6 +328,43 @@
         </article>
       </aside>
       <section class="col center wide">
+        <article class="card log-card">
+          <div class="log-tabs">
+            <span class="is-on">目前上架與行情</span>
+            <em id="quotes-summary">尚未讀取商城</em>
+          </div>
+          <div class="stats" id="quotes-stats"></div>
+          <div class="table-wrap" style="max-height:220px;margin-top:8px;">
+            <table id="quotes-groups">
+              <thead>
+                <tr><th>商品</th><th>品質</th><th>件數</th><th>最低</th><th>中位</th><th>最高</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div class="table-wrap" style="max-height:220px;margin-top:10px;">
+            <table id="quotes-listings">
+              <thead>
+                <tr><th>商品</th><th>品質</th><th>價格</th><th>賣家</th><th>代碼</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </article>
+        <article class="card log-card">
+          <div class="log-tabs">
+            <span class="is-on">最近消失的上架／個人結算</span>
+            <em id="quotes-trade-note">需要連續兩次快照才能推測；不是官方成交紀錄</em>
+          </div>
+          <div class="table-wrap">
+            <table id="quotes-trades">
+              <thead>
+                <tr><th>時間</th><th>商品</th><th>品質</th><th>價格</th><th>說明</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </article>
         <article class="card log-card">
           <div class="log-tabs">
             <span class="is-on">監控結果</span>

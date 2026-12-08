@@ -13,7 +13,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from tabbybot.character import format_character
 from tabbybot.client import (
@@ -47,7 +47,10 @@ from tabbybot.quests import (
 from tabbybot.keychain import KeychainError, KeychainStore, default_keychain
 from tabbybot.loggingutil import configure_logging, redact_mapping, redact_text, short_address
 from tabbybot.market import filter_listings, new_matches
+from tabbybot.market_data import MarketQuotes
 from tabbybot import __version__
+from tabbybot import deaths as deathlog
+from tabbybot import drops as droplog
 from tabbybot.wallet import (
     WalletError,
     address_from_key,
@@ -147,6 +150,36 @@ def clean_combat_options(options: dict[str, Any], base: dict[str, Any]) -> dict[
     return result
 
 
+def clean_avoid_players(raw: Any) -> list[str]:
+    """Trim, drop empties, case-insensitive de-dupe. Accept a list or one-name-per-line text."""
+    if raw is None:
+        items: list[Any] = []
+    elif isinstance(raw, str):
+        items = raw.replace(",", "\n").splitlines()
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        raise GuiError("過濾名單必須是文字或名單")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if item is None:
+            continue
+        name = str(item).strip()
+        if not name:
+            continue
+        if len(name) > 64:
+            raise GuiError("過濾名單每一行最多 64 個字")
+        key = name.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(name)
+        if len(out) > 100:
+            raise GuiError("過濾名單最多 100 個")
+    return out
+
+
 class GuiApp:
     def __init__(
         self,
@@ -171,8 +204,15 @@ class GuiApp:
         from tabbybot.efficiency import EfficiencyTracker
         self.efficiency = EfficiencyTracker(vault_path.parent / "efficiency.json")
         self.combat_options = dict(COMBAT_DEFAULTS)
+        self.avoid_players: list[str] = []
         self._load_settings()
         self._closed = threading.Event()
+        self.drops = droplog.DropTracker()
+        try:
+            deathlog.backfill_from_logs()
+        except Exception:
+            log.exception("補死亡紀錄失敗")
+
 
         def character_ticker() -> None:
             # Keep EXP readings flowing for the efficiency panel even if no page is open.
@@ -200,6 +240,7 @@ class GuiApp:
         self._market_stop = threading.Event()
         self._hunt_thread: threading.Thread | None = None
         self._market_thread: threading.Thread | None = None
+        self.quotes = MarketQuotes()
         self._holder: dict[str, Any] = {}
         self._log_handler = MemoryLogHandler(self.logs)
         logging.getLogger().addHandler(self._log_handler)
@@ -218,6 +259,7 @@ class GuiApp:
             "quest_reroll": False,
             "quest_priority": False,
             "fast_quest": False,
+            "auto_cancel": True,
             "no_kite_level": 30,
             "auto_farm": True,
             "farm_target_level": int(getattr(getattr(config, "farm", None), "target_level", DEFAULT_FARM_LEVEL) or DEFAULT_FARM_LEVEL),
@@ -243,6 +285,7 @@ class GuiApp:
             pass
         self._disconnect_hunt()
         self.stop_market()
+        self.stop_quotes()
         self.lock_wallet()
         root = logging.getLogger()
         if self._log_handler in root.handlers:
@@ -350,6 +393,7 @@ class GuiApp:
     def lock_wallet(self) -> None:
         self._disconnect_hunt()
         self.stop_market()
+        self.stop_quotes()
         with self.lock:
             self.private_key = ""
             self.game_token = ""
@@ -419,20 +463,19 @@ class GuiApp:
             controller.auto_return = bool(options["auto_return"])
         controller.apply_combat_options(self.combat_options)
         self._apply_quest_flags(controller)
+        self._apply_avoid_players(controller)
         controller.resume_hunt()
         self.hunt_running = True
         self.hunt_error = ""
+        self.start_quotes()
         log.info("繼續打怪（未重新登入）。")
 
     def _schedule_auto_restart(self, options: dict[str, Any]) -> None:
-        """程式意外出錯停掉時自動重開：30／60／120 秒後重試，一小時最多 3 次。"""
+        """程式意外出錯停掉時自動重開：30／60／120 秒後重試，之後每 5 分鐘一直重試。"""
         now = time.time()
         hist = [t for t in getattr(self, "_auto_restarts", []) if now - t < 3600]
-        if len(hist) >= 3:
-            log.error("一小時內已自動重開 3 次，不再自動重開，請檢查紀錄。")
-            self._auto_restarts = hist
-            return
-        delay = (30, 60, 120)[len(hist)]
+        # 主人要求（12/1）：伺服器斷線時不能放棄，之後每 5 分鐘一直重試
+        delay = (30, 60, 120)[len(hist)] if len(hist) < 3 else 300
         hist.append(now)
         self._auto_restarts = hist
         stop_evt = self._hunt_stop
@@ -479,10 +522,14 @@ class GuiApp:
         self.config.hunt.elite_only = bool(options.get("elite_only", False))
         auto_combat = bool(options.get("auto_combat", True))
         auto_return = bool(options.get("auto_return", True))
+        old_stop = self._hunt_stop
         self._hunt_stop = threading.Event()
+        if old_stop is not None and old_stop is not self._hunt_stop:
+            old_stop.set()
         self._holder = {}
         self.hunt_error = ""
         self.hunt_running = True
+        self.start_quotes()
 
         def worker() -> None:
             import asyncio
@@ -492,8 +539,52 @@ class GuiApp:
             asyncio.set_event_loop(loop)
             stop = asyncio.Event()
 
+            # Stall diagnostics: tell "whole process/VM frozen" from "event loop blocked".
+            import socket as _socket
+            _socket.setdefaulttimeout(20)
+            _hb = {"t": time.monotonic()}
+
+            def _beat() -> None:
+                _hb["t"] = time.monotonic()
+                loop.call_later(1.0, _beat)
+
+            loop.call_soon(_beat)
+
+            hunt_stop = self._hunt_stop
+
+            def _stall_monitor() -> None:
+                last_self = time.monotonic()
+                last_wall = time.time()
+                dumped = False
+                last_pause_log = 0.0
+                while not hunt_stop.is_set():
+                    time.sleep(1.0)
+                    now, wall = time.monotonic(), time.time()
+                    own_gap, wall_gap = now - last_self, wall - last_wall
+                    last_self, last_wall = now, wall
+                    if own_gap > 5.0 or wall_gap > 5.0:
+                        # Bind to this hunt's stop event, and print once per pause
+                        # (leftover monitors used to log the same freeze ~20 times).
+                        if wall - last_pause_log >= 8.0:
+                            log.warning("整個程式停頓：monotonic %.0f 秒、牆鐘 %.0f 秒（機器被暫停或凍結，不是程式卡住）", own_gap, wall_gap)
+                            last_pause_log = wall
+                        dumped = False
+                        continue
+                    stale = now - _hb["t"]
+                    if stale > 8.0 and not dumped:
+                        dumped = True
+                        import traceback
+                        tid = getattr(self._hunt_thread, "ident", None)
+                        frame = sys._current_frames().get(tid)
+                        stack = "".join(traceback.format_stack(frame)[-6:]) if frame else "?"
+                        log.warning("事件迴圈被擋住 %.0f 秒，卡在：\n%s", stale, stack)
+                    elif stale <= 8.0:
+                        dumped = False
+
+            threading.Thread(target=_stall_monitor, daemon=True, name="tabbybot-stall-monitor").start()
+
             def watch() -> None:
-                self._hunt_stop.wait()
+                hunt_stop.wait()
                 loop.call_soon_threadsafe(stop.set)
 
             threading.Thread(target=watch, daemon=True).start()
@@ -548,6 +639,7 @@ class GuiApp:
                     controller.pin_map(map_id)
                     controller.apply_combat_options(self.combat_options)
                     self._apply_quest_flags(controller)
+                    self._apply_avoid_players(controller)
                     return
                 time.sleep(0.05)
 
@@ -583,6 +675,7 @@ class GuiApp:
         self._save_settings()
         try:
             self.stop_market()
+            self.stop_quotes()
         except Exception:
             pass
         self._disconnect_hunt()
@@ -623,10 +716,10 @@ class GuiApp:
             self._apply_quest_flags(controller)
 
     def update_quest_options(self, options: dict[str, Any]) -> None:
-        for key in ("auto_quest", "task_limited", "quest_map_auto", "auto_replace", "skip_vendetta", "quest_reroll", "quest_priority", "fast_quest", "auto_farm"):
+        for key in ("auto_quest", "task_limited", "quest_map_auto", "auto_replace", "skip_vendetta", "quest_reroll", "quest_priority", "fast_quest", "auto_cancel", "auto_farm"):
             if key in options:
                 self.quest_options[key] = bool(options[key])
-        # 自動任務不再提供取消 / 重骰 / 跳過（會耗每日次數）；接 100 隻時一律進任務地圖。
+        # 重骰／跳過開關已停用。交裝備與殺人任務由 auto_cancel（預設開啟）走官方取消接口。
         self.quest_options["auto_replace"] = False
         self.quest_options["skip_vendetta"] = False
         self.quest_options["quest_reroll"] = False
@@ -664,6 +757,7 @@ class GuiApp:
             return
         controller.apply_quest_options({
             **self.quest_options,
+            "task_limited": False,  # 主人要求（12/1）：沒任務也要練，不被控制台預設值蓋回「任務有限模式」
             "daily_mode": self.daily_running,
             "auto_farm": self.quest_options.get("auto_farm", True),
             "farm_target_level": self.quest_options.get("farm_target_level", DEFAULT_FARM_LEVEL),
@@ -714,6 +808,10 @@ class GuiApp:
             self.quest_options["quest_priority"] = bool(options["quest_priority"])
         if "fast_quest" in options:
             self.quest_options["fast_quest"] = bool(options["fast_quest"])
+        if "auto_cancel" in options:
+            self.quest_options["auto_cancel"] = bool(options["auto_cancel"])
+        else:
+            self.quest_options.setdefault("auto_cancel", True)
         self.quest_options["auto_farm"] = bool(options.get("auto_farm", True))
         if "no_kite_level" in options:
             try:
@@ -933,6 +1031,32 @@ class GuiApp:
         self._market_stop.set()
         self.market_running = False
 
+    def start_quotes(self) -> None:
+        if getattr(self, "logged_out", False):
+            return
+        if not self.unlocked():
+            return
+        try:
+            self.quotes.ensure_started(self.config, self._ensure_token)
+        except Exception as exc:
+            log.error("拍賣行情啟動失敗：%s", type(exc).__name__)
+
+    def stop_quotes(self) -> None:
+        self.quotes.stop()
+
+    def refresh_quotes(self) -> dict[str, Any]:
+        if getattr(self, "logged_out", False):
+            raise GuiError("已登出遊戲，請先按「開始打怪」再連線。")
+        if not self.unlocked():
+            raise GuiError("請先解鎖錢包。")
+        self.start_quotes()
+        return self.quotes.refresh_now()
+
+    def market_quotes(self, item: str = "") -> dict[str, Any]:
+        if not self.quotes.updated_at and self.unlocked() and not getattr(self, "logged_out", False):
+            self.start_quotes()
+        return self.quotes.quotes(item)
+
 
     def _controller(self):
         return self._holder.get("controller")
@@ -949,6 +1073,7 @@ class GuiApp:
         try:
             token = self._ensure_token()
             player = fetch_player(self.config, token)
+            _drop_t0 = time.time()
             try:
                 equipment = fetch_equipment(self.config, token)
             except ClientError as exc:
@@ -977,6 +1102,11 @@ class GuiApp:
             except Exception as exc:
                 payload["page"] = None
                 log.info("角色頁面資料整理失敗：%s", type(exc).__name__)
+            try:
+                if equipment:
+                    self.drops.observe(equipment, payload.get("stats"), controller, _drop_t0)
+            except Exception:
+                log.exception("掉落紀錄失敗")
             payload["error"] = self.character.get("error") or ""
             payload["status"] = "已更新"
             payload["updated_at"] = time.time()
@@ -1092,6 +1222,10 @@ class GuiApp:
                 self.combat_options = clean_combat_options(data["combat"], COMBAT_DEFAULTS)
             except GuiError:
                 pass
+        try:
+            self.avoid_players = clean_avoid_players(data.get("avoid_players"))
+        except GuiError:
+            self.avoid_players = []
         self._apply_saved_quest_options()
         self.logged_out = bool(data.get("logged_out"))
 
@@ -1119,7 +1253,7 @@ class GuiApp:
         quest = self._saved_settings.get("quest") if isinstance(getattr(self, "_saved_settings", None), dict) else None
         if not isinstance(quest, dict):
             return
-        for key in ("auto_quest", "task_limited", "quest_map_auto", "auto_replace", "skip_vendetta", "quest_reroll", "quest_priority", "fast_quest", "auto_farm"):
+        for key in ("auto_quest", "task_limited", "quest_map_auto", "auto_replace", "skip_vendetta", "quest_reroll", "quest_priority", "fast_quest", "auto_cancel", "auto_farm"):
             if key in quest:
                 self.quest_options[key] = bool(quest[key])
         if "no_kite_level" in quest:
@@ -1149,9 +1283,23 @@ class GuiApp:
             if getattr(self, "pinned_map", None):
                 payload["hunt"] = {"pinned_map": int(self.pinned_map)}
             payload["logged_out"] = bool(getattr(self, "logged_out", False))
+            payload["avoid_players"] = list(getattr(self, "avoid_players", []))
             self.settings_path.write_text(json.dumps(payload, ensure_ascii=False), "utf-8")
         except OSError:
             log.info("設定檔無法寫入。")
+
+    def update_avoid_players(self, raw: Any) -> list[str]:
+        self.avoid_players = clean_avoid_players(raw)
+        self._save_settings()
+        controller = self._holder.get("controller")
+        if controller is not None and hasattr(controller, "apply_avoid_players"):
+            controller.apply_avoid_players(self.avoid_players)
+        log.info("已更新過濾名單：%s", "、".join(self.avoid_players) or "（空）")
+        return list(self.avoid_players)
+
+    def _apply_avoid_players(self, controller: Any) -> None:
+        if controller is not None and hasattr(controller, "apply_avoid_players"):
+            controller.apply_avoid_players(getattr(self, "avoid_players", []))
 
     def update_combat_options(self, options: dict[str, Any]) -> dict[str, Any]:
         self.combat_options = clean_combat_options(options or {}, self.combat_options)
@@ -1322,6 +1470,7 @@ class GuiApp:
             "hunt_error": self.hunt_error,
             "alert": self.current_alert(),
             "combat": dict(self.combat_options),
+            "avoid_players": list(getattr(self, "avoid_players", [])),
             "efficiency": self.efficiency.table(),
             "webhook": self.webhook.settings(),
             "market_error": self.market_error,
@@ -1342,6 +1491,7 @@ class GuiApp:
                 "quest_reroll": self.quest_options.get("quest_reroll", False) if controller is None else bool(getattr(controller, "quest_reroll", False)),
                 "quest_priority": self.quest_options.get("quest_priority", False) if controller is None else bool(getattr(controller, "quest_priority", False)),
                 "fast_quest": self.quest_options.get("fast_quest", False) if controller is None else bool(getattr(controller, "fast_quest", False)),
+                "auto_cancel": self.quest_options.get("auto_cancel", True) if controller is None else bool(getattr(controller, "auto_cancel", True)),
                 "no_kite_level": self.quest_options.get("no_kite_level", 30) if controller is None else int(getattr(controller, "no_kite_level", 30)),
                 "auto_farm": self.quest_options.get("auto_farm", True) if controller is None else bool(controller.auto_farm),
                 "farm_target_level": self.quest_options.get("farm_target_level", DEFAULT_FARM_LEVEL) if controller is None else int(controller.farm_target_level),
@@ -1366,11 +1516,14 @@ class GuiApp:
             "market": {
                 "summary": self.market_summary,
                 "matches": list(self.market_matches),
+                "quotes": self.quotes.state_payload(),
             },
             "logs": list(self.logs)[-80:],
             "character": dict(self.character),
             "session": self._session_stats(controller),
             "chat": list(getattr(controller, "chat_log", [])) if controller is not None else [],
+            "deaths": deathlog.state_payload(),
+            "drops": self.drops.state_payload(),
         }
 
 
@@ -1459,12 +1612,19 @@ def make_handler(app: GuiApp):
                 _send_json(self, 200, {"ok": True, **updater.check()})
                 return
             if path == "/api/navgrid":
-                from urllib.parse import parse_qs
                 try:
                     map_id = int((parse_qs(urlparse(self.path).query).get("map") or ["0"])[0])
                 except ValueError:
                     map_id = 0
                 _send_json(self, 200, {"ok": True, **navgrid_payload(map_id)})
+                return
+            if path in {"/api/market/listings", "/api/market/history", "/api/market/quotes"}:
+                query = parse_qs(urlparse(self.path).query)
+                item = (query.get("item") or query.get("q") or [""])[0]
+                _send_json(self, 200, app.market_quotes(item))
+                return
+            if path == "/api/avoid_players":
+                _send_json(self, 200, {"ok": True, "avoid_players": list(getattr(app, "avoid_players", []))})
                 return
             self.send_error(404, "Not found")
 
@@ -1578,6 +1738,10 @@ def make_handler(app: GuiApp):
                 app.stop_market()
                 log.info("已停止商城監控。")
                 return {"ok": True}
+            if path == "/api/market/refresh":
+                payload = app.refresh_quotes()
+                payload["ok"] = True
+                return payload
             if path == "/api/quests/refresh":
                 quests = app.refresh_quests()
                 return {"ok": True, "quests": format_quest_rows(quests), "quest_status": app.quest_status}
@@ -1635,6 +1799,10 @@ def make_handler(app: GuiApp):
             if path == "/api/chat/send":
                 message = app.send_chat(str(body.get("message") or ""))
                 return {"ok": True, "message": message}
+            if path == "/api/avoid_players":
+                raw = body.get("avoid_players", body.get("names", body.get("text", [])))
+                names = app.update_avoid_players(raw)
+                return {"ok": True, "avoid_players": names}
             raise GuiError("找不到這個操作。")
 
     return Handler

@@ -148,13 +148,15 @@ PORTAL_CENTERS = {
     (6, 8): (1376.0, 1888.0), (8, 6): (3232.0, 6240.0),
     (4, 9): (5088.0, -32.0), (9, 4): (3232.0, 6240.0),
     (2, 10): (96.0, 4704.0), (10, 2): (3232.0, 6240.0),
-    (4, 12): (7360.0, 6016.0), (12, 4): (4640.0, 5024.0),
-    (2, 13): (7488.0, 4544.0), (13, 2): (4332.0, 3736.0),
+    (4, 12): (7360.0, 6016.0), (12, 4): (4640.0, 5152.0),  # HIGHLAND_RETURN_RECT center, not landing
+    (2, 13): (7488.0, 4544.0), (13, 2): (4512.0, 4000.0),  # WHITE_SNOW_RETURN_RECT center, not landing
 }
 PORTAL_ARRIVE_DISTANCE = 1.0
 TRAVEL_SYNC_WAIT_SEC = 0.9
 TRAVEL_RESULT_TIMEOUT_SEC = 6.5
 TRAVEL_RETRY_SEC = 3.0
+TRAVEL_DISTANCE_REWALK_HITS = 5      # distance rejects in a row -> re-walk with server position
+TRAVEL_DISTANCE_RELOGIN_SEC = 180.0  # still rejected after this -> relogin
 
 # Human-readable server travel_result reasons.
 TRAVEL_REJECT_REASONS = {
@@ -184,6 +186,7 @@ ATTACK_ERROR_TEXT = {
 
 # Stuck watchdog (overnight self-heal)
 WATCHDOG_NO_EXP_SEC = 180.0          # EXP/kills unchanged while hunting (3 min)
+WATCHDOG_NO_COMBAT_PROGRESS_SEC = 600.0  # no kills/progress and not in combat (even during quest/travel)
 WATCHDOG_NO_ATTACK_SEC = 60.0        # moving near a mob with no shot and no EXP
 WATCHDOG_NO_MOVE_SEC = 120.0         # position unchanged, and not resting
 WATCHDOG_STALE_TARGET_SEC = 60.0     # same target, distance and HP frozen
